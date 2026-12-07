@@ -1,5 +1,7 @@
 ---
 name: pokemon-custom-effect
+display_name: 宝可梦自定义效果脚本
+display_name_en: Pokémon Custom Effects & Scripts
 description: 给 Pokémon Essentials 同人游戏加「自定义效果」和「自定义脚本」—— 特性/道具/招式效果、没有钩子时的方法级补丁，以及用户想要的任何功能脚本（变速、热键、自动回血、跳过演出、遇敌开关、HUD、自动存档…）。自动识别引擎世代（v16~v21.1）与计时模型（按帧 / 按秒）、读出游戏自己的效果注册表与参数签名、在当前游戏里找出脚本该挂的位置（每帧 / 输入 / 战斗 / 存档 / 换图）、把代码写成一段可回滚的脚本插到 Main 之前。当用户说要加特性/道具/招式效果、改战斗逻辑、挂 BattleHandlers/AbilityEffects、加任何全局功能脚本（变速、热键、常驻逻辑、改引擎行为），或者问「这个效果/功能该写在哪」时使用。
 ---
 
