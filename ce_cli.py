@@ -21,8 +21,9 @@
     install  <game> --kind ... --slug my_ability --body b.rb
                                             生成 + 校验 + 写进游戏（默认 dry-run 关闭）
     install  <game> --kind script --template speed --slug game_speed --params "factor=2.5"
-                                            自定义脚本：变速 / 热键 / 任意 Ruby
+                                            自定义脚本（任意功能）：变速 / 热键 / 每帧 / 任意 Ruby
     tpl      <game>                         脚本模板清单 + 这个游戏适合哪个
+    entry    <game> [--want 战斗]           脚本能挂在哪（现读游戏找落点）
     remove   <game> --slug my_ability       只删这一段
     list     <game>                         现在装了哪些段
     verify   <game> [--file f]              语法/结构校验
@@ -287,20 +288,29 @@ def cmd_tpl(args):
             continue
         row = {"template": name, "title": spec["title"], "desc": spec["desc"],
                "params": spec["params"], "needs_body": spec["body"],
-               "fit": "通用"}
+               "when": spec.get("when", ""), "fit": "通用"}
         if args.game:
             if name == "speed":
                 plan = E.speed_plan(args.game, fam)
                 row["plan"] = plan
                 row["fit"] = plan["note"]
-            elif name == "hotkey":
+            elif name in ("hotkey", "loop"):
                 row["fit"] = ("能挂：这个游戏有 Input.update"
                               if _has_input_update(args.game)
-                              else "⚠ 没找到 Input.update，热键可能挂不住（先 grep 确认）")
+                              else "⚠ 没找到 Input.update，得改用别的每帧入口"
+                                   "（先 entry / grep 找）")
         items.append(row)
     res = {"family": fam, "templates": items}
     if args.game and (not args.name or args.name == "speed"):
         res["timing"] = G.timing(args.game)
+    return out(res)
+
+
+def cmd_entry(args):
+    """脚本能挂在哪：每帧 / 输入 / 战斗 / 存档 / 换图…（全部现读这个游戏）"""
+    res = L.entries(args.game, args.want or "")
+    res["family"] = G.profile(args.game)["family"]
+    res["timing"] = G.timing(args.game)
     return out(res)
 
 
@@ -401,8 +411,11 @@ def build_parser():
 
     s = sub.add_parser("tpl", help="脚本模板清单（哪个适合这个游戏、走哪条路）")
     s.add_argument("game", nargs="?", default="", help="游戏根目录（可选）")
-    s.add_argument("--name", default="", help="只看某一个模板（speed / hotkey / misc）")
+    s.add_argument("--name", default="", help="只看某一个模板（loop / hotkey / speed / misc）")
     s.set_defaults(func=cmd_tpl)
+
+    s = add("entry", cmd_entry, "脚本能挂在哪：每帧 / 输入 / 战斗 / 存档 / 换图…")
+    s.add_argument("--want", default="", help="按关键词筛（战斗 / 存档 / 每帧 …）")
 
     s = add("verify", cmd_verify, "校验语法/结构")
     s.add_argument("--file", default="")

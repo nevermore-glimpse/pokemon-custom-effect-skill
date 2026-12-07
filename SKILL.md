@@ -1,6 +1,6 @@
 ---
 name: pokemon-custom-effect
-description: 给 Pokémon Essentials 同人游戏加「自定义效果」和「自定义脚本」—— 特性/道具/招式效果、没有钩子时的方法级补丁，以及变速、热键这类整局功能脚本。自动识别引擎世代（v16~v21.1）与计时模型（按帧 / 按秒）、读出游戏自己的效果注册表与参数签名、把代码写成一段可回滚的脚本插到 Main 之前。当用户说要加特性/道具/招式效果、改战斗逻辑、挂 BattleHandlers/AbilityEffects、加游戏变速/热键/常驻功能、或者问「这个效果该写在哪」时使用。
+description: 给 Pokémon Essentials 同人游戏加「自定义效果」和「自定义脚本」—— 特性/道具/招式效果、没有钩子时的方法级补丁，以及用户想要的任何功能脚本（变速、热键、自动回血、跳过演出、遇敌开关、HUD、自动存档…）。自动识别引擎世代（v16~v21.1）与计时模型（按帧 / 按秒）、读出游戏自己的效果注册表与参数签名、在当前游戏里找出脚本该挂的位置（每帧 / 输入 / 战斗 / 存档 / 换图）、把代码写成一段可回滚的脚本插到 Main 之前。当用户说要加特性/道具/招式效果、改战斗逻辑、挂 BattleHandlers/AbilityEffects、加任何全局功能脚本（变速、热键、常驻逻辑、改引擎行为），或者问「这个效果/功能该写在哪」时使用。
 ---
 
 # 宝可梦同人工具 · 自定义效果 / 脚本
@@ -12,11 +12,11 @@ description: 给 Pokémon Essentials 同人游戏加「自定义效果」和「�
 | | 落点 | 用什么 |
 |---|---|---|
 | **效果**（特性 / 道具 / 招式） | 挂在一个 ID 上的战斗逻辑 | `hooks` 现读处理器 → `--kind ability/item/move` |
-| **脚本**（变速、热键、常驻功能） | 整局行为，不挂 ID | `tpl` 选模板 → `--kind script` |
+| **脚本**（用户想要的任何功能） | 时机：每帧 / 按键 / 某个方法 / 启动时 | `entry` 找落点 + `tpl` 选骨架 → `--kind script` |
 
 工具不猜：钩子名、参数个数、招式类名全部从**这个游戏自己的脚本**里读出来；
 引擎版本先看版本号，再用函数指纹对官方基准（9 个版本内置）；
-**计时模型**（按帧还是按秒）也从脚本里数出来 —— 这决定变速脚本怎么写。
+**脚本能挂在哪**（`entry`）和**计时模型**（按帧还是按秒）同样是现读的。
 
 ## 环境
 
@@ -69,6 +69,9 @@ description: 给 Pokémon Essentials 同人游戏加「自定义效果」和「�
     别读存档、地图、`GameData`（会 `Unknown ID`）。
 14. **要覆盖插件里也定义的方法就 `--defer`**：我们排在插件之前，
     被抢了就包进 `PkmnCE.after_plugins`。
+15. **脚本先找落点，再写代码**：需求 → `entry`（现读这个游戏）→ 形态 → 代码。
+    别背方法名：换地图 v21.1 是 `Scene_Map#transfer_player`、旧版是
+    `pbTransferPlayer`；`entry` 的 `missing` 就是在提醒你改名了。
 
 ## 工作流
 
@@ -76,7 +79,7 @@ description: 给 Pokémon Essentials 同人游戏加「自定义效果」和「�
 CE="python <技能目录>/ce_cli.py"
 ```
 
-下面是**效果**的六步；**脚本**（变速 / 热键 / 常驻功能）跳到最后那节「自定义脚本」。
+下面是**效果**的六步；**脚本**（用户想要的任何功能）跳到最后那节「自定义脚本」。
 
 ### 1. 认引擎
 
@@ -152,49 +155,87 @@ $CE remove <游戏目录> --slug xxx  # 只删这一段（备份照旧）
 $CE verify <游戏目录>             # 整份脚本结构检查
 ```
 
-## 自定义脚本（变速 / 热键 / 常驻功能）
+## 自定义脚本（用户想要的任何功能）
 
-不挂 ID、不改战斗逻辑，给整个游戏加功能的活，走 `--kind script`。
+脚本 = 不挂 ID、不靠处理器的一切功能：变速、热键、自动回血、跳演出、遇敌开关、
+HUD、自动存档、改某个引擎方法的判定……**变速只是其中一个例子，别把它当模板**。
 
-### 1. 选模板（顺便让它判断这个游戏该怎么做）
+要交付的是**流程**，不是「从模板里挑一个」：
+**判形态 → 在这个游戏里找落点 → 写最小代码 → 校验 → 进游戏验**。
+
+### 1. 判形态（决定代码长什么样）
+
+| 需求形状 | 例子 | 形态 |
+|---|---|---|
+| 一直在起作用 | 自动回血、HUD、检测到就做点事 | `--template loop`（每帧，挂 `Input.update`） |
+| 玩家按键触发 | 一键存档、调试开关、跳过演出 | `--template hotkey` |
+| 某件事发生时插一段 | 开战前改配置、进图初始化、存档前写数据 | `--kind patch` 那个方法 |
+| 启动时一次 / 自己造东西 | 读配置、定义新类 | `--template misc` |
+| 战斗内某 ID 的逻辑 | 特性 / 道具 / 招式效果 | **不是脚本**，回去走 `hooks` |
+
+判据：**「什么时候发生」有现成方法吗？** 有 → patch；没有但需要「一直/按键」→
+loop / hotkey；都没有 → misc 自己造。
+
+### 2. 找落点（现读这个游戏，别背方法名）
 
 ```bash
-$CE tpl <游戏目录>                 # 三个模板 + 这个游戏适合哪个
-$CE tpl <游戏目录> --name speed    # 只看变速：plan.model / plan.note
+$CE entry <游戏目录>                  # 每帧 / 输入 / 战斗 / 遇敌 / 换图 / 存档 / HP / 对话框
+$CE entry <游戏目录> --want 存档      # 按关键词筛
+$CE tpl   <游戏目录>                  # 四个模板 + 这个游戏适合哪个
 ```
 
-`plan.model`：`frame`（v20.1 及以前，按帧计时）/ `time`（v21 起，按秒计时）/
-`mixed` / `unknown`。**这是变速写法的唯一依据**，不是版本号背下来的。
+`entry` 给的是**这个游戏真实的脚本名 + 行号 + 建议**；`missing` 里的说明这一代
+改名/拆类了 → 换 `grep` 搜关键词，再 `func` 读真实源码。
 
-### 2. 装
+同一件事跨版本名字不同，**以 entry/grep 为准**：换地图 v21.1 是
+`Scene_Map#transfer_player`，旧版常见 `pbTransferPlayer`。
+
+### 3. 装
 
 ```bash
-# 变速：按住 SHIFT 加速，F5 锁存；倍率 2.5
+# 每帧常驻（大多数需求）：正文 = 每帧要做的事
+$CE install <游戏目录> --kind script --template loop --slug auto_heal \
+    --inline 'return if !$player || !$player.party
+hurt = $player.party.find { |p| p.hp > 0 && p.hp < p.totalhp }
+return if !hurt
+hurt.pbRecoverHP(1)'
+
+# 热键
+$CE install <游戏目录> --kind script --template hotkey --slug quick_save \
+    --params "key=F6" --inline 'SaveData.save if $player'
+
+# 某件事发生时（patch）：先 alias 原方法再调
+$CE install <游戏目录> --kind patch --parent Scene_Map \
+    --hook "transfer_player" --slug init_on_map --body /tmp/patch.rb
+
+# 变速（特例：要读计时模型，见下）
 $CE install <游戏目录> --kind script --template speed --slug game_speed \
-    --params "factor=2.5" --desc "变速：按住 SHIFT / F5 锁存"
-
-# 热键：按一下 F6 干一件事（正文写那件事）
-$CE install <游戏目录> --kind script --template hotkey --slug debug_key \
-    --params "key=F6" --inline 'pbMessage(_INTL("F6 通了")) if $scene.is_a?(Scene_Map)'
-
-# 任意脚本：原样落一段（定义模块、挂方法、启动时跑一次）
-$CE install <游戏目录> --kind script --template misc --slug boot_log --body /tmp/boot.rb
+    --params "factor=2.5"
 ```
 
-参数写错直接报错（`factor` 只收 0.1~8、键名只收 RGSS 常量），不会静默生成垃圾。
+### 4. 变速为什么特殊（唯一需要先读引擎的需求）
 
-### 3. 验
+```bash
+$CE tpl <游戏目录> --name speed     # plan.model = frame / time / mixed
+```
+
+v20.1 及以前按帧计时（脚本里 `Graphics.frame_rate` 出现 224 次）→ 改帧率就快；
+v21 起按秒计时（`System.uptime` 333 次）+ `vsync`/`syncToRefreshrate` 锁帧 →
+改帧率**完全无效**，只能缩放 `System.uptime`。模板按 `plan.model` 自动选，不用你判断。
+
+### 5. 验
 
 ```bash
 $CE verify <游戏目录>   # 结构 + ruby -c + 脚本专有 warning（改帧率没用、直接 def update、puts）
 $CE remove <游戏目录> --slug game_speed
 ```
 
-游戏侧：能进标题、能读档 → 没崩；按住键有加速 → 生效。
-不生效的排查表在 `reference/scripts.md`。
+游戏侧：能进标题、能读档 → 没崩（`NameError` 会直接黑屏）；行为不对看
+`errorlog.txt` 和自己写的 `ce_script.log`。排查表在 `reference/scripts.md`。
 
 **别把「效果」写成「脚本」，也别把「脚本」写成「效果」**：
-特性/道具/招式逻辑永远走处理器（`hooks`），脚本只放整局行为。
+特性/道具/招式逻辑永远走处理器（`hooks`），脚本放其它一切。
+
 
 ## 引擎世代速查
 
@@ -215,6 +256,7 @@ v18 起招式效果方法统一为 `pbEffectGeneral(user)` /
 
 ```bash
 $CE tpl   <游戏>                                                          # 脚本模板 + 这个游戏适合哪个
+$CE entry <游戏> [--want 战斗]                                            # 脚本能挂在哪（现读游戏）
 $CE func  <游戏> --script Battle_Battler --name "abilityActive?" --official  # 源码 + 与官方基准比对
 $CE state <游戏> --script Battle_AbilityEffects                            # 这脚本被作者改过几个函数
 $CE class <游戏> --name StatUpMove                                         # 取某个招式效果类
@@ -229,7 +271,7 @@ $CE grep  <游戏> --pattern "pbShowAbilitySplash"                           # �
 
 - `reference/api_matrix.md` —— 三世代 × 三种效果的注册表与参数表（实测）
 - `reference/cookbook.md` —— 常见需求的可用代码（照抄改 ID 即可）
-- `reference/scripts.md` —— 自定义脚本：变速的两套写法、热键、调试、排查表
+- `reference/scripts.md` —— 自定义脚本的方法论：判形态、找落点、四种骨架、排查表
 - `reference/pitfalls.md` —— 踩过的坑，写代码前先扫一眼
 
 ## 目录
@@ -247,7 +289,8 @@ pokemon-custom-effect/
 ├── ce_boot.py     环境引导（找主项目是可选的）
 ├── _vendor/       内置 rmarshal.py（Ruby Marshal 读写，纯标准库）
 ├── data/          baselines.json.gz（9 个版本的函数指纹基准）
-├── templates/     .rb 模板（处理器 / 招式类 / 老引擎 alias / 方法补丁 / 变速 / 热键 / 任意脚本）
+├── templates/     .rb 模板（处理器 / 招式类 / 老引擎 alias / 方法补丁 /
+│                  每帧常驻 / 热键 / 变速 / 任意脚本）
 ├── reference/     速查表
 ├── tools/         维护脚本（重新生成基准包）
 └── tests/         自测

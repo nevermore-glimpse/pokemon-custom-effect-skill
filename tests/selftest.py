@@ -231,6 +231,31 @@ def test_script():
         except ValueError:
             check("拒绝" + why, True)
 
+    # 通用脚本：先找落点，再用「每帧常驻」骨架
+    ent = L.entries(g21)
+    keys = [e["key"] for e in ent["entries"]]
+    check("找到每帧 / 输入落点", "loop" in keys and "input" in keys, keys)
+    check("v21 九类落点都在", not ent["missing"],
+          [m["key"] for m in ent["missing"]])
+    check("落点带脚本名和行号",
+          all(e["script"] and e["line"] > 0 for e in ent["entries"]))
+    check("按关键词筛（战斗）", any(e["key"] == "battle"
+                                    for e in L.entries(g21, "战斗")["entries"]))
+    check("v21 换图是新名字",
+          any("transfer_player" in e["text"]
+              for e in ent["entries"] if e["key"] == "transfer"))
+
+    loop_ = E.render_script("loop", "21", "auto_heal",
+                            body='$ce_healed = 1 if $player', game_dir=g21)
+    check("每帧模板带开关", "$ce_auto_heal_on" in loop_["code"], loop_["plan"])
+    check("每帧模板带日志", "ce_script.log" in loop_["code"])
+    check("每帧模板挂在 Input.update 后面",
+          "alias_method :__ce_orig_update, :update" in loop_["code"])
+    check("每帧模板结构 OK", V.check_snippet(loop_["code"], g21)["ok"],
+          V.check_snippet(loop_["code"], g21)["problems"])
+    check("每个模板都写了适用场景",
+          all(E.SCRIPT_TEMPLATES[t].get("when") for t in E.SCRIPT_TEMPLATE_ORDER))
+
     dfor = E.render_script("speed", "21", "spd", game_dir=g21, defer=True)
     check("--defer 包上 after_plugins",
           "PkmnCE.after_plugins do" in dfor["code"], dfor["code"][:120])

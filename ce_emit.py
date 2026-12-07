@@ -137,29 +137,40 @@ _DEFAULT_MOVE_CODE = {"legacy": "1F0", "v18": "1F0", "v19": "1F0"}
 # ------------------------------------------------------------------
 # params 是默认值；`--params "factor=3,hold_key=CTRL"` 覆盖。
 SCRIPT_TEMPLATES = {
-    "speed": {
-        "file": "script_speed.rb",
-        "title": "游戏变速",
-        "desc": "按住 / 锁存加速（帧率法 + 时间缩放，按这个游戏的计时模型自动选）",
-        "params": {"factor": "2.0", "hold_key": "SHIFT", "toggle_key": "F5"},
-        "body": False,
+    "loop": {
+        "file": "script_loop.rb",
+        "title": "每帧常驻逻辑",
+        "desc": "每帧跑一段（挂在 Input.update 之后），带开关和日志 —— 大多数脚本需求都是这个形状",
+        "when": "「一直都在起作用」的功能：检测、UI 刷新、自动行为、条件触发",
+        "params": {},
+        "body": True,
     },
     "hotkey": {
         "file": "script_hotkey.rb",
         "title": "热键触发",
-        "desc": "按一下某个键就跑一段代码（调试开关、一键存档、跳过演出…）",
+        "desc": "按一下某个键就跑一段代码",
+        "when": "玩家主动触发的功能：调试开关、一键存档、跳过演出、开菜单",
         "params": {"key": "F6"},
         "body": True,
+    },
+    "speed": {
+        "file": "script_speed.rb",
+        "title": "游戏变速",
+        "desc": "按住 / 锁存加速（帧率法 + 时间缩放，按这个游戏的计时模型自动选）",
+        "when": "变速范例：需要读引擎计时模型的复杂脚本，流程和其它脚本一样",
+        "params": {"factor": "2.0", "hold_key": "SHIFT", "toggle_key": "F5"},
+        "body": False,
     },
     "misc": {
         "file": "script_misc.rb",
         "title": "任意脚本",
-        "desc": "原样落一段 Ruby（定义模块、挂方法、改全局开关）",
+        "desc": "原样落一段 Ruby（定义模块、alias 某个方法、初始化都行）",
+        "when": "上面三个都不像时：自定义类、启动时跑一次、改别人的方法",
         "params": {},
         "body": True,
     },
 }
-SCRIPT_TEMPLATE_ORDER = ("speed", "hotkey", "misc")
+SCRIPT_TEMPLATE_ORDER = ("loop", "hotkey", "speed", "misc")
 
 # 按键名：Input:: 后面的常量。给错就是 NameError（游戏一启动就黑屏），必须挡在前面。
 _KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -550,6 +561,20 @@ def _key_used(game_dir, key):
     return False
 
 
+def _ident_of(slug):
+    """slug → 合法的 Ruby 标识符片段（game-speed → game_speed）。"""
+    s = re.sub(r"[^0-9A-Za-z]+", "_", str(slug or "")).strip("_").lower()
+    if not s:
+        s = "script"
+    return ("ce_" + s) if s[0].isdigit() else s
+
+
+def _camel_of(ident):
+    """game_speed → GameSpeed（模块名）。"""
+    parts = [p for p in str(ident or "").split("_") if p]
+    return "".join(p[:1].upper() + p[1:] for p in parts) or "Script"
+
+
 def _check_key(game_dir, key, field):
     """
     键名不在 RGSS 标准表里、这个游戏又没用过 → 直接拒。
@@ -663,6 +688,16 @@ def render_script(template, family, slug, body="", desc="", params=None,
         plan = {"key": key}
         code = _fill(read_template(spec["file"]), {
             "SLUG": slug, "DESC": desc, "KEY": key, "BODY": _indent(body, 8),
+        })
+    elif name == "loop":
+        if not str(body or "").strip():
+            raise ValueError("loop 模板要正文：每帧要干的事（--body 文件 / --inline 代码）")
+        ident = _ident_of(slug)
+        mod = _camel_of(ident)
+        plan = {"module": "PkmnCE::" + mod, "flag": "$ce_%s_on" % ident}
+        code = _fill(read_template(spec["file"]), {
+            "SLUG": slug, "DESC": desc, "MODULE": mod,
+            "FLAG": "ce_%s_on" % ident, "BODY": _indent(body, 8),
         })
     else:                                    # misc
         if not str(body or "").strip():

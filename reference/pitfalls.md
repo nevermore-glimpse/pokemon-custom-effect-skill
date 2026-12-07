@@ -108,7 +108,13 @@
 28. `def self.xxx` 的方法要用限定名找（`GameData.load_all`），
     `func --name load_all --script GameData` 能取到源码。
 
-## 自定义脚本（变速 / 热键 / 常驻功能）
+## 自定义脚本（任何功能：每帧 / 热键 / patch / 初始化）
+
+31. **先找落点，再写代码。** 别背方法名 —— 换地图 v21.1 是
+    `Scene_Map#transfer_player`（`003_Game processing/002_Scene_Map.rb:72`）、
+    旧版是 `pbTransferPlayer`；存档 v21.1 是 `StartGame` 的 `def self.save(...)`。
+    `entry` 给的就是这个游戏真实的脚本名+行号，`missing` 里的说明这一代改名了，
+    改用 `grep`/`func` 确认再动手。同一件事在不同世代名字不一样是常态。
 
 32. **v21 起改帧率不会加速。** v20.1 及以前按帧计时（脚本里
     `Graphics.frame_rate` 出现 224 次，v20.1 自己就 `Graphics.frame_rate = 40`），

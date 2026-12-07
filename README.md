@@ -2,7 +2,7 @@
 
 # 宝可梦同人工具 · 自定义效果 / 脚本（Skill）
 
-一个装在 AI 编程助手里的**技能（Skill）**：你说「给游戏加个登场降特攻的特性」，agent 就会自动认引擎、读钩子、生成可回滚的 Ruby 效果代码并写进你的 Pokémon Essentials 同人游戏；你说「加个 3 倍速、按 Shift 加速」，它也认得出这一代引擎按帧还是按秒计时，生成对应写法的变速脚本。覆盖引擎世代 v16 ~ v21.1。
+一个装在 AI 编程助手里的**技能（Skill）**：你说「给游戏加个登场降特攻的特性」，agent 就会自动认引擎、读钩子、生成可回滚的 Ruby 效果代码并写进你的 Pokémon Essentials 同人游戏；你说「队伍受伤自动回血」「按 F6 一键存档」「加个 3 倍速」，它先在**这个游戏里**找到该挂的位置（每帧 / 输入 / 战斗 / 存档 / 换图），再按形态生成代码。覆盖引擎世代 v16 ~ v21.1。
 
 ![type](https://img.shields.io/badge/type-Skill-purple)
 ![python](https://img.shields.io/badge/python-3.8%2B-blue)
@@ -57,12 +57,14 @@
 | 加道具效果 | 「让道具 MYITEM 命中后追加灼伤」                            |
 | 加招式效果 | 「新招式用一个登场时降攻击的效果，FunctionCode 你帮我挑」             |
 | 改战斗判定 | 「让对手的特性失效，需要改 `Battle::Battler#abilityActive?`」 |
-| 加游戏变速 | 「给这个游戏加 2.5 倍速，按住 Shift 加速、F5 锁存」               |
+| 加常驻功能 | 「队伍里有怪受伤就每秒回 1 点血」                              |
 | 加热键功能 | 「按 F6 一键回满队伍 HP」                               |
-| 加常驻脚本 | 「启动时把调试信息写到日志文件里」                              |
+| 加游戏变速 | 「给这个游戏加 2.5 倍速，按住 Shift 加速、F5 锁存」               |
+| 改引擎行为 | 「进新地图时记录一下，方便我做图鉴」                              |
+| 加启动脚本 | 「启动时把调试信息写到日志文件里」                              |
 | 问该写哪 | 「这个效果该写在哪个钩子里？」                                 |
 
-agent 会自行执行：识别引擎（`scan`）、识别钩子（`hooks`）、确认 ID（`check`）、生成并落盘（`install`）、收尾校验（`verify`）；脚本类需求走 `tpl` 选模板 + `--kind script`。
+agent 会自行执行：识别引擎（`scan`）、识别钩子（`hooks`）、确认 ID（`check`）、生成并落盘（`install`）、收尾校验（`verify`）；脚本类需求先 `entry` 找落点、`tpl` 选骨架，再 `--kind script`。
 
 ### 底层命令（调试 / 高级用法）
 
@@ -78,10 +80,12 @@ $CE check  <游戏目录> --kind ability --id MYABILITY              # ID 是否
 $CE install <游戏目录> --kind ability --id MYABILITY --hook OnSwitchIn \
     --slug my_ability --body /tmp/body.rb --desc "登场时降低对手特攻"
 
-# 自定义脚本（变速 / 热键 / 任意 Ruby）
-$CE tpl     <游戏目录>                                   # 模板清单 + 这个游戏适合哪个
-$CE install <游戏目录> --kind script --template speed --slug game_speed --params "factor=2.5"
+# 自定义脚本（任何功能）
+$CE entry   <游戏目录> [--want 存档]                     # 脚本能挂在哪（现读游戏）
+$CE tpl     <游戏目录>                                   # 骨架清单 + 这个游戏适合哪个
+$CE install <游戏目录> --kind script --template loop --slug auto_heal --body body.rb
 $CE install <游戏目录> --kind script --template hotkey --params "key=F6" --body press.rb
+$CE install <游戏目录> --kind script --template speed --slug game_speed --params "factor=2.5"
 
 $CE list   <游戏目录>            # 现在装了哪些段
 $CE remove <游戏目录> --slug my_ability
@@ -95,6 +99,7 @@ $CE verify <游戏目录>            # 整份脚本结构检查
 
 - **识别引擎**：`scan` 读版本号与脚本容器；读不出时按函数指纹判定 `family`（16/17/18/19/20/21）。
 - **识别钩子**：`hooks` 从游戏真实注册表列出可用钩子与参数，或按中文需求推荐（如「登场时降特攻」→ `OnSwitchIn`）。
+- **识别落点**：`entry` 在游戏脚本里找每帧循环、`Input.update`、战斗开始、遇敌、换图、存档、HP、对话框的真实位置（给脚本名 + 行号），顺带报哪些没找到（说明改名了）。
 - **识别计时**：`tpl` 数游戏脚本里 `System.uptime` 与 `Graphics.frame_rate` 的出现次数，判定这一代是按帧还是按秒计时 —— 变速脚本据此选「改帧率」还是「缩放时间」。
 - **生成**：`render` / `install` 用模板渲染外壳，你只写方法体；产物包进 `[ce] custom effects` 脚本、插在 Main 之前，每段用 `# >>> ce:<slug>` / `# <<< ce:<slug>` 标记。
 - **校验与回滚**：`install` 自动备份并回读校验；`remove` 只删一段；`verify` 做结构检查（`end` 配对、括号、标记、注册表存在性、脚本专有 warning，可选 `ruby -c`）。
@@ -123,13 +128,13 @@ v18 起招式效果方法统一为 `pbEffectGeneral(user)` / `pbEffectAgainstTar
 6. **没有数据就没有效果**：特性/道具/招式 ID 必须先存在于 `PBS/*.txt`（或 `.dat`），`check` 会告诉你缺哪条、要补什么。
 7. **对玩家显示的文本一律 `_INTL("…")`**，否则翻译不了。
 8. **改官方已有特性行为**：同一 ID 再注册一次是**替换**不是叠加。
-9. **脚本类（变速/热键）另有三条**：每帧入口只能 alias 再调原方法（`Input.update` / `System.uptime`）；变速先看计时模型，v21 上改帧率无效；按键只能是 RGSS 常量（`SHIFT/CTRL/F5~F12/A/B/C/X/Y/Z/L/R`），写错会让游戏启动 `NameError`。
+9. **脚本类另有四条**：先 `entry` 找落点再写代码（别背方法名，换地图在 v21 是 `transfer_player`、旧版是 `pbTransferPlayer`）；每帧入口只能 alias 再调原方法（`Input.update` / `System.uptime`）；变速先看计时模型，v21 上改帧率无效；按键只能是 RGSS 常量（`SHIFT/CTRL/F5~F12/A/B/C/X/Y/Z/L/R`），写错会让游戏启动 `NameError`。
 
 ## 文档
 
 - [`reference/api_matrix.md`](reference/api_matrix.md) —— 三世代 × 三种效果的注册表与参数表（实测）+ 各代计时 API
 - [`reference/cookbook.md`](reference/cookbook.md) —— 常见需求的可用代码（照抄改 ID 即可）
-- [`reference/scripts.md`](reference/scripts.md) —— 自定义脚本：变速的两套写法、热键、日志调试、不生效排查表
+- [`reference/scripts.md`](reference/scripts.md) —— 自定义脚本方法论：判形态、找落点、四种骨架、日志调试、不生效排查表（变速作为案例）
 - [`reference/pitfalls.md`](reference/pitfalls.md) —— 遇到的问题，写代码前先扫一眼
 
 ## FAQ

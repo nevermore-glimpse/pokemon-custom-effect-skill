@@ -314,6 +314,106 @@ def timing(game_dir):
     return {"model": model, "uptime_hits": up, "frame_rate_hits": fr, "why": why}
 
 
+# ------------------------------------------------------------------
+# 脚本落点（用户想「给游戏加个功能」时，先在这个游戏里找能挂的地方）
+# ------------------------------------------------------------------
+# 不做「版本 → 入口名」的死表：同人游戏会把方法改名、拆类，所以每条候选都
+# ① 先看特征字符串在不在，② 再用正则取位置，③ 找不到就明说「这个游戏里没有」。
+_ENTRIES = (
+    {"key": "loop", "label": "每帧循环",
+     "need": "Graphics.update",
+     "rx": r"^[ \t]*Graphics\.update[ \t]*$",
+     "advice": "整帧的主循环。想「一直都在起作用」的逻辑挂在这里（或挂 Input.update）；"
+               "注意每帧都跑，别放重活"},
+    {"key": "input", "label": "输入刷新 Input.update",
+     "need": "Input",
+     "scope": r"(?:module|class)[ \t]+Input\b",
+     "rx": r"^[ \t]*def[ \t]+(?:self\.)?update\b",
+     "advice": "热键 / 按键类逻辑挂这里最稳：Input.update 之后按键状态才刷新，"
+               "trigger? 不会连触发两帧"},
+    {"key": "boot", "label": "启动流程",
+     "need": "mainFunction",
+     "rx": r"^[ \t]*def[ \t]+mainFunction\w*|PluginManager\.runPlugins|Game\.initialize",
+     "advice": "脚本加载后、进游戏前。初始化开关/读配置可以，别读存档和地图"},
+    {"key": "battle", "label": "战斗开始",
+     "need": "Battle",
+     "rx": r"^[ \t]*def[ \t]+(?:self\.)?(?:pbStartBattle|start_core|pbBattle)\b",
+     "advice": "每场战斗的入口。要「开战前改点什么」就 patch 它（alias 后先跑原逻辑）"},
+    {"key": "encounter", "label": "野生遇敌",
+     "need": "Wild",
+     "rx": r"^[ \t]*def[ \t]+(?:self\.)?pbGenerateWildPokemon\b"
+           r"|^[ \t]*def[ \t]+(?:self\.)?pbWildBattle\b",
+     "advice": "遇敌判定/生成。改遇敌率、加条件遇敌都从这儿进"},
+    {"key": "transfer", "label": "换地图",
+     "need": "transfer",
+     "rx": r"^[ \t]*def[ \t]+(?:self\.)?(?:pbTransferPlayer|transfer_player)\b"
+           r"|^[ \t]*def[ \t]+setup\([ \t]*map_id",
+     "advice": "地图切换入口。进图时初始化自己的数据挂这里"},
+    {"key": "save", "label": "存档",
+     "need": "save",
+     "rx": r"^[ \t]*def[ \t]+(?:self\.)?save\b|^[ \t]*def[ \t]+pbSave\b",
+     "advice": "存档入口。想把自定义数据写进存档，就在这里前后插一段"},
+    {"key": "hp", "label": "HP 变化",
+     "need": "HP",
+     "rx": r"^[ \t]*def[ \t]+pbChangeHP\b|^[ \t]*def[ \t]+pbRecoverHP\b",
+     "advice": "掉血/回血的公共口。做「残血效果」这类全局逻辑比逐个招式钩更省事"},
+    {"key": "message", "label": "对话框",
+     "need": "pbMessage",
+     "rx": r"^[ \t]*def[ \t]+pbMessage\b",
+     "advice": "弹一句提示的最短路径；演出类脚本多半会用到"},
+)
+
+
+def entries(game_dir, want=""):
+    """
+    这个游戏里「脚本能挂在哪」→ {"entries": [...], "missing": [...], "api": {...}}
+
+    ★ 自定义脚本的通用做法是「先找落点，再写代码」，不是背方法名：
+      同人游戏改过名/拆过类时，`func`/`grep` 能读到真相，这张表只是个起点。
+    """
+    want = str(want or "").strip()
+    out, missing, seen = [], [], {}
+    max_per_key = 3
+    api = {"input_update": False, "uptime": False, "frame_rate": False}
+    for _mode, _key, _path, name, text in game_scripts(game_dir):
+        text = text.replace("\r\n", "\n").replace("\r", "\n")   # rxdata 里是 CRLF
+        if "Input::" in text and "def update" in text:
+            api["input_update"] = True
+        if "System.uptime" in text:
+            api["uptime"] = True
+        if "Graphics.frame_rate" in text:
+            api["frame_rate"] = True
+        for spec in _ENTRIES:
+            if spec["need"] not in text:
+                continue
+            if spec.get("scope") and not re.search(spec["scope"], text):
+                continue
+            for m in re.finditer(spec["rx"], text, re.M):
+                line = text.count("\n", 0, m.start()) + 1
+                hit = {"key": spec["key"], "label": spec["label"],
+                       "script": name, "line": line,
+                       "text": text.split("\n")[line - 1].strip()[:160],
+                       "advice": spec["advice"]}
+                if seen.get(spec["key"], 0) >= max_per_key or \
+                        hit["text"].rstrip().endswith("; end"):
+                    continue          # 同一类最多列 3 处；跳过 `def self.x; end` 桩
+                if not any(h["key"] == hit["key"] and h["script"] == name
+                           for h in out):
+                    out.append(hit)
+                    seen[spec["key"]] = seen.get(spec["key"], 0) + 1
+                break
+    found = {h["key"] for h in out}
+    for spec in _ENTRIES:
+        if spec["key"] not in found:
+            missing.append({"key": spec["key"], "label": spec["label"],
+                            "why": "这个游戏里没找到（可能被改名/拆过），"
+                                   "用 grep --pattern 搜关键词"})
+    if want:
+        text_of = lambda h: "%s %s %s" % (h["label"], h["key"], h["advice"])
+        out = [h for h in out if want in text_of(h)]
+    return {"want": want, "entries": out[:40], "missing": missing, "api": api}
+
+
 def engine_ref(version, script, fname):
     """
     官方同版本某函数的源码（写补丁时当参照）。

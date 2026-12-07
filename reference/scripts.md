@@ -1,121 +1,135 @@
-# 自定义脚本（没有钩子、也不挂 ID 的活）
+# 自定义脚本：从一句需求到能跑的代码
 
-效果（特性 / 道具 / 招式）解决的是「某个 ID 的战斗逻辑」。
-这一页解决的是另一种需求：**给整个游戏加功能** —— 变速、热键、常驻 UI、跳过演出、
-随机遇敌开关、调试输出。
+效果（特性 / 道具 / 招式）解决「挂在某个 ID 上的战斗逻辑」。
+**自定义脚本解决其它一切**：任意功能都算 —— 变速、热键、自动回血、跳过演出、
+遇敌开关、HUD、自动存档、把数据写进存档、改某个引擎方法的判定……
 
-三条命令覆盖全部：
-
-```bash
-$CE tpl     <游戏>                                  # 模板清单 + 这个游戏适合哪个
-$CE install <游戏> --kind script --template speed --slug game_speed --params "factor=2.5"
-$CE install <游戏> --kind script --template hotkey --params "key=F6" --body press.rb
-$CE install <游戏> --kind script --template misc --body code.rb
-$CE remove  <游戏> --slug game_speed                # 撤掉（备份照旧）
-```
-
-| 模板 | 要正文 | 参数 | 干什么 |
-|---|---|---|---|
-| `speed` | 不要 | `factor` `hold_key` `toggle_key` | 按住加速 / 按一下锁存 |
-| `hotkey` | 要 | `key` | 按一下某个键跑你的正文 |
-| `misc` | 要 | — | 原样落一段 Ruby |
-
-生成物和效果代码进同一个脚本（`[ce] custom effects`，插在 Main 之前），
-一样按 `# >>> ce:<slug>` 分段、可单独 `remove`。
+工具给的不是「一堆模板让你套」，是**一条流程**：
+**说清什么时候发生什么 → 在这个游戏里找到那个位置 → 选对形态写最小代码 → 校验 → 进游戏验**。
 
 ---
 
-## 一、变速：为什么有两套写法（实测，不是猜的）
+## 一、先分清是哪一类（这决定代码长什么样）
 
-变速在所有引擎上都不是「一行代码」的事，因为**世代之间的计时方式整个换了**：
-
-| 世代 | 计时方式 | 实测依据 | 变速怎么做 |
+| 需求的形状 | 例子 | 挂在哪 | 形态 |
 |---|---|---|---|
-| v16 ~ v18 | 按帧（RGSS1 原生 40 帧） | 老引擎就是 40 帧/秒的帧计数 | `Graphics.frame_rate` 上调 |
-| v19 ~ v20.1 | 按帧 | v20.1 脚本里 `Graphics.frame_rate` 出现 **224 次**、`System.uptime` **0 次**；`001_Technical/001_MKXP_Compatibility.rb` 第一行就是 `Graphics.frame_rate = 40` | 同上 |
-| v21 / v21.1 | 按秒 | 脚本里 `System.uptime` 出现 **333 次**、`Graphics.frame_rate` 只有 **4 次**；`mkxp.json` 里 `vsync: true` + `syncToRefreshrate: true`（帧率锁死显示器刷新率） | 缩放 `System.uptime` |
+| 一直在起作用 | 自动回血、秒表 HUD、检测某状态就做点事 | 每帧入口（`Input.update` / `Graphics.update`） | `--template loop` |
+| 玩家按键触发 | 一键存档、调试开关、跳过演出、开菜单 | `Input.update` 之后判键 | `--template hotkey` |
+| 某件事发生时插一段 | 开战前改配置、进图时初始化、存档前写数据 | 那个方法本身 | `--kind patch`（alias 后调原方法） |
+| 启动时跑一次 | 读配置、注册全局开关、定义新类 | 脚本加载时（Main 之前） | `--template misc` |
+| 需要「新东西」 | 新的窗口类、新的数据结构 | 自己定义类/模块 | `--template misc` |
+| 战斗内某 ID 的逻辑 | 特性、道具、招式效果 | **那不是脚本**，是效果 | `hooks` + `--kind ability/item/move` |
 
-`ce_cli` 自己读这个游戏的脚本来判断，不用你指定：
-
-```bash
-$CE tpl <游戏> --name speed
-# plan.model = frame / time / mixed
-# plan.note  = 「这个游戏按秒计时（System.uptime 出现 333 次…），改帧率无效 —— 改成缩放时间」
-```
-
-### 帧率法（v16 ~ v20.1）
-
-```ruby
-@base_rate ||= (Graphics.frame_rate rescue 40)
-rate = (@base_rate * (want ? FACTOR : 1.0)).round
-begin
-  Graphics.frame_rate = rate
-rescue StandardError
-  # 这个引擎不让写帧率：别炸，靠时间缩放那条路
-end
-```
-
-动画、`pbWait`、移动、演出全按帧算，帧率翻倍 = 整局翻倍。这是从 v16 用到 v20.1 的老办法
-（社区里叫 turbo / 加速脚本，KleinStudio 那版就是按 `Input.pressex?` 切 `Graphics.frame_rate`）。
-
-### 时间缩放（v21 起）
-
-v21 的引擎重写过计时：**动画、等待、玩家移动全按秒**。证据：
-
-- `Game_Player`：`System.uptime - @lastdirframe >= 0.075`（转向/走动节流）
-- `Game_Character`：`@wait_start = System.uptime`、`System.uptime - @wait_start < @wait_count`
-- `TilemapRenderer`：动画帧用 `(System.uptime - @timer_start) / @frame_duration`
-
-所以把「交回去的秒数」乘上倍率，等于整局加速：
-
-```ruby
-module System
-  class << self
-    unless method_defined?(:__ce_orig_uptime)
-      alias_method :__ce_orig_uptime, :uptime
-    end
-
-    def uptime
-      PkmnCE::Speed.scale(__ce_orig_uptime)
-    end
-  end
-end
-```
-
-`scale` 用「真实 delta × 当前倍率」累加虚拟时钟，切换倍率时**不断档**（不会跳、不会回退）：
-
-```ruby
-def scale(real)
-  if @last_real.nil? || real < @last_real      # 首次 / 时钟回退（重启、换档）
-    @last_real = real
-    @virt = real
-    return real
-  end
-  delta = real - @last_real
-  @last_real = real
-  @virt += delta * (active? ? FACTOR : 1.0)
-  @virt
-end
-```
-
-### 别踩的
-
-- **v21 上写 `Graphics.frame_rate = 120` 是白费力气**：vsync + syncToRefreshrate 把帧率锁在
-  显示器刷新率，而且动画根本不按帧计时。`verify` 会对这种代码直接给 warning。
-- **倍率别超 4**。有些逻辑写成「每帧最多推进多少秒」，倍率太高会跳帧、抖动；
-  2 ~ 3 是最舒服的区间。
-- **BGM 不会跟着变快**（音高也不变），音画会不同步 —— 这是速度挂的通病，接受它。
-- **游戏内「游戏时间」会虚高**：v21 的游玩时长是拿 uptime 差值累加的，3 倍速就是 3 倍时长。
-- 默认键：按住 `SHIFT` 加速，`F5` 锁存/取消。`F8` 是截图、`F9` 是调试菜单，别抢。
+判据很简单：**「什么时候发生」有现成的方法吗？**
+有 → patch 它；没有、但需要「一直」或「按键」→ loop / hotkey；什么都没有 → misc 自己造。
 
 ---
 
-## 二、热键
+## 二、五步流程
 
-按键必须**在 `Input.update` 之后**判断 —— 那一步才刷新按键状态。写在 `Graphics.update`
-之后会读到上一帧的状态，`trigger?` 可能连触发两帧（锁存类功能会「按一次等于没按」）。
+### ① 把需求翻译成「什么时机 + 什么条件 + 做什么」
+
+「队伍受伤自动回血」→ 每帧检查队伍里有没有 `0 < hp < totalhp` 的怪，有就回 1 点。
+「遇敌率减半」→ 遇敌判定时把概率乘 0.5。
+说不清时机的需求，先拆时机，别急着写代码。
+
+### ② 在这个游戏里找落点（别背方法名）
+
+```bash
+$CE entry <游戏>                 # 每帧 / 输入 / 战斗 / 遇敌 / 换图 / 存档 / HP / 对话框
+$CE entry <游戏> --want 战斗     # 按关键词筛
+```
+
+输出是**这个游戏真实的脚本名 + 行号**：
+
+```json
+{"key": "transfer", "label": "换地图", "script": "Scene_Map", "line": 72,
+ "text": "def transfer_player(cancel_swimming = true)",
+ "advice": "地图切换入口。进图时初始化自己的数据挂这里"}
+```
+
+找不到的会列进 `missing`（说明这一代改了名或拆过类），那就换关键词：
+
+```bash
+$CE grep <游戏> --pattern "def .*transfer"
+$CE grep <游戏> --pattern "pbGenerateWildPokemon|wild_battle"
+$CE func <游戏> --script Scene_Map --name transfer_player   # 看真实源码再动手
+```
+
+★ 同一件事在不同世代名字不一样，**以 entry / grep 的结果为准**。例：
+换地图在 v21.1 是 `Scene_Map#transfer_player`（`003_Game processing/002_Scene_Map.rb:72`），
+旧版常见 `pbTransferPlayer`；存档在 v21.1 是 `StartGame` 里的 `def self.save(...)`。
+
+### ③ 选形态
+
+- **能改一个已有方法就够** → `--kind patch`（alias 原方法 → 先调它 → 再插自己的逻辑）。
+  有插件的游戏默认 `--defer auto`，会推迟到插件加载之后。
+- **需要「一直」或「按键」** → loop / hotkey 模板，它已经帮你把 `Input.update` 挂好、
+  加了 `unless method_defined?` 守卫。
+- **啥都没有** → misc，自己定义模块/类；注意它跑在 `Game.initialize` 之前。
+
+### ④ 写最小代码
+
+四条硬规矩（`verify` 会查前三条）：
+
+1. **不改原逻辑**：patch 里用 `ret = __ce_orig_xxx(*args)` 拿原结果，再基于它返回。
+2. **有守卫**：alias 用 `unless method_defined?(:__ce_orig_xxx)`；
+   patch 一个会被自己间接调用的方法（如 `abilityActive?`）时加全局守卫防递归。
+3. **能关掉**：loop 模板给你 `$ce_<slug>_on`；自己写的也用 `$ce_` 前缀的全局变量，
+   别污染 `$game_*`。
+4. **对玩家显示的文字 `_INTL("…")`**。
+
+### ⑤ 校验 + 进游戏验
+
+```bash
+$CE install <游戏> --kind script --template loop --slug my_thing --body body.rb
+$CE verify  <游戏>          # 结构 + ruby -c + 脚本专有 warning
+$CE list    <游戏>          # 确认这一段在
+```
+
+游戏侧：能进标题 / 能读档 = 脚本没炸（`NameError` 会直接黑屏）；
+行为不对就看 `errorlog.txt` 和 `ce_script.log`。不生效的排查表在最后一节。
+
+---
+
+## 三、四种骨架（模板只是骨架，正文是你的逻辑）
+
+### A. 每帧常驻（`--template loop`）—— 大多数需求是这个形状
+
+```bash
+$CE install <游戏> --kind script --template loop --slug auto_heal \
+    --desc "队伍有怪受伤时回血" --inline 'return if !$player || !$player.party
+hurt = $player.party.find { |p| p.hp > 0 && p.hp < p.totalhp }
+return if !hurt
+hurt.pbRecoverHP(1)'
+```
+
+生成的外壳（节选）：
 
 ```ruby
+module PkmnCE
+  module AutoHeal
+    class << self
+      def enabled?
+        $ce_auto_heal_on != false        # 想关掉：$ce_auto_heal_on = false
+      end
+
+      def log(text)                      # 落 ce_script.log；游戏里没有 stdout
+        File.open("ce_script.log", "a") do |f|
+          f.puts("#{Time.now.strftime('%Y-%m-%d %H:%M:%S')} [auto_heal] #{text}")
+        end
+      rescue StandardError
+        nil
+      end
+
+      def update
+        return if !enabled?
+        # ↑ 你的正文，每帧跑一次
+      end
+    end
+  end
+end
+
 module Input
   class << self
     unless method_defined?(:__ce_orig_update)
@@ -124,89 +138,165 @@ module Input
 
     def update(*args)
       ret = __ce_orig_update(*args)
-      if trigger?(Input::F6)
-        # 你的正文
-      end
+      PkmnCE::AutoHeal.update
       ret
     end
   end
 end
 ```
 
-- `trigger?` = 这一帧刚按下（一次性动作），`press?` = 按住（持续动作）。
-- 按键名只能是 RGSS 常量：`A B C X Y Z L R SHIFT CTRL ALT DOWN LEFT RIGHT UP F5~F12`。
-  写 `Input::Q` 这种不存在的东西 = 启动时 `NameError`，游戏直接黑屏；工具会**拒绝**
-  生成本游戏没用过的非标准键名。
-- 别用 `Input.pressex?`（RMXP 有、mkxp 没有 → 一换运行时就是 `NoMethodError`）。
+要点：每帧都跑，**只做判断 + 改状态**；要节流就自己计数（`@tick % 40`），
+或者比 `System.uptime` 的差值；重活（读文件、遍历大会话）别放进来。
 
----
+### B. 热键（`--template hotkey`）
 
-## 三、调试：游戏里看不到 `puts`
+```bash
+$CE install <游戏> --kind script --template hotkey --slug quick_save \
+    --params "key=F6" --inline 'SaveData.save if $player'
+```
 
-Windows 版连控制台都不开，`puts` / `p` 写了等于没写。要日志就落文件（落在游戏根目录）：
+按键**必须**在 `Input.update` 之后判断（这一步才刷新状态），否则 `trigger?`
+可能连触发两帧，锁存类功能表现为「按了没反应」。
+`trigger?` = 刚按下；`press?` = 按住。按键名只能是 RGSS 常量
+（`A B C X Y Z L R SHIFT CTRL ALT DOWN LEFT RIGHT UP F5~F12`），
+写 `Input::Q` 会在启动时 `NameError`；工具会拒绝游戏里没用过的非标准键名。
+
+### C. 改已有方法（`--kind patch`）—— 「某件事发生时插一段」
+
+```bash
+$CE install <游戏> --kind patch --parent Scene_Map --hook "transfer_player" \
+    --slug init_on_map --body patch.rb
+```
+
+```ruby
+ret = __ce_orig_transfer_player(*args)      # 先让原逻辑跑
+$ce_map_visited ||= {}
+$ce_map_visited[$game_map.map_id] = true    # 再补自己的事
+ret
+```
+
+- 参数个数不固定 → 用 `*args` 收，原样传回去。
+- 有插件时用 `--defer`（auto 已处理）：插件在本脚本之后加载，同名 `def` 会顶掉你。
+- 只想改返回值（伤害、速度、概率）就别 patch，走效果钩子，那里有现成的 `mult`。
+
+### D. 启动时一次 / 自己造东西（`--template misc`）
 
 ```ruby
 module PkmnCE
-  def self.log(text)
-    File.open("ce_script.log", "a") { |f| f.puts("#{Time.now.strftime('%H:%M:%S')} #{text}") }
-  rescue StandardError
-    nil
+  def self.config
+    @config ||= { "fast_text" => true }
   end
 end
-
-PkmnCE.log("speed factor=2.5 enabled")
 ```
 
-`verify` 看到 `puts` / `p` 会给 warning（不挡写入，但基本等于白写）。
+这段在 `Game.initialize` 之前跑：可以定义类、模块、全局开关；
+**不能**读存档、地图、`GameData`（数据还没加载，会 `Unknown ID`）。
 
 ---
 
-## 四、常驻逻辑挂在哪
+## 四、按需求挑落点（entry 能查到的东西，各自的用法）
 
-| 想干的事 | 挂哪 |
-|---|---|
-| 每帧跑（UI、计时、条件检测） | `Input.update` 之后（`hotkey` 模板就是这个壳） |
-| 每 N 秒 / 定时 | 自己累加 `System.uptime` 差值，别用帧数 |
-| 启动时跑一次 | `misc` 模板正文（在 Main 之前，**别读存档 / 地图 / GameData**） |
-| 战斗里的每回合、每招 | 那是效果，走 `hooks` + `--kind ability/item/move` |
-| 存档 / 读档时 | `--kind patch`（`SaveData`、`Game.save` 之类），带 `--defer` |
-| 改某个引擎方法 | `--kind patch`，别在脚本里直接 `def`（会顶掉原逻辑） |
+| 想做的事 | 挂哪（以 entry 结果为准） | 注意 |
+|---|---|---|
+| 一直在跑的逻辑 | loop / `Input.update` | 每帧都跑，别放重活 |
+| 按键触发 | hotkey / `Input.update` | 只在 `Input.update` 之后判键 |
+| 开战前 / 战斗开始时 | `pbStartBattle` / `start_core` | 战斗对象还没建好时别碰 battler |
+| 遇敌率、条件遇敌 | `pbGenerateWildPokemon` / `pbWildBattle` | 返回 `nil` = 不遇敌 |
+| 进图初始化 | `transfer_player` / `pbTransferPlayer` / `Game_Map#setup` | 老版新名不同，先 entry |
+| 存档前后 | `Game.save` / `StartGame#save` | 想存自定义数据就塞进存档哈希 |
+| 掉血 / 回血全局处理 | `pbChangeHP` / `pbRecoverHP` | 比逐个招式钩省事 |
+| 弹一句话 | `pbMessage` | 演出类脚本必用 |
+| 逐帧时间 | `System.uptime`（v21+）/ `Graphics.frame_count`（v20-） | 别用帧数当秒 |
 
 ---
 
-## 五、插件：我们的脚本先跑
+## 五、案例：变速（为什么它比一般脚本麻烦）
 
-`[ce] custom effects` 排在插件**之前**，插件里同名 `def` 会把我们顶掉。
-脚本模板默认不延迟（`Input.update` / `System.uptime` 很少有插件抢），
-真被抢了就加 `--defer on`：
+变速是「每帧 + 要懂引擎计时」的特例，正好演示**为什么要现读引擎而不是背写法**。
+
+| 世代 | 实测 | 变速怎么做 |
+|---|---|---|
+| v16 ~ v18 | RGSS1 原生按帧 | `Graphics.frame_rate` 上调 |
+| v19 ~ v20.1 | 脚本里 `Graphics.frame_rate` 出现 **224~237 次**、`System.uptime` **0 次**（v20.1 自己就写 `Graphics.frame_rate = 40`） | 同上 |
+| v21 / v21.1 | `System.uptime` **333 次**、`Graphics.frame_rate` 只剩 4 次；`mkxp.json` 开着 `vsync` + `syncToRefreshrate` | **改帧率无效**，缩放 `System.uptime` |
+
+`ce_cli` 自己数这些出现次数得出 `plan.model`：
 
 ```bash
-$CE install <游戏> --kind script --template speed --slug game_speed --defer on
+$CE tpl <游戏> --name speed
+# plan.model = frame / time / mixed    ← 这就是该用哪套写法的唯一依据
 ```
 
-生成的代码会被包进 `PkmnCE.after_plugins do ... end`，等 `PluginManager.runPlugins`
-返回之后再挂。`--defer auto`（默认）只在插件确实定义了 `update` / `uptime` 时才延迟。
+时间缩放的核心（`--template speed` 生成的就是这段）：
+
+```ruby
+module System
+  class << self
+    unless method_defined?(:__ce_orig_uptime)
+      alias_method :__ce_orig_uptime, :uptime
+    end
+
+    def uptime                          # 交回去的是「虚拟时钟」
+      PkmnCE::Speed.scale(__ce_orig_uptime)
+    end
+  end
+end
+```
+
+```ruby
+def scale(real)
+  if @last_real.nil? || real < @last_real      # 首次 / 时钟回退
+    @last_real = real
+    @virt = real
+    return real
+  end
+  delta = real - @last_real
+  @last_real = real
+  @virt += delta * (active? ? FACTOR : 1.0)     # 累加，不是 real * FACTOR
+  @virt
+end
+```
+
+为什么必须累加：直接 `real * FACTOR` 会在切倍率那一瞬间跳一大截，
+引擎里存着的 `@wait_start`、`@lastdirframe` 全是旧基准 → 画面抽一下。
+
+其它注意：v21 上写 `Graphics.frame_rate = 120` 白费力气（`verify` 会 warning）；
+倍率别超 4（有逻辑按「每帧最多推进多少秒」写，会抖）；BGM 不跟着快；
+游戏内「游戏时间」统计会虚高。
+
+**换任何别的脚本需求，流程一模一样**：先 `entry` 找落点，再按形态写，
+最后 `verify`。区别只是变速这一步多了一个「读计时模型」的判断。
 
 ---
 
-## 六、装完怎么验
+## 六、调试与排查
 
-```bash
-$CE verify <游戏>          # 结构 + ruby -c（有 ruby 就跑）
-$CE list   <游戏>          # 这一段的 slug / 行数
+游戏里没有可见的 stdout（Windows 版连控制台都不开），日志写文件：
+
+```ruby
+PkmnCE::AutoHeal.log("hp changed: #{hurt.name}")     # loop 模板自带
+File.open("ce_script.log", "a") { |f| f.puts "…" }   # 手写也行
 ```
-
-游戏侧检查：
-
-1. 能进标题、能读档 —— 没黑屏说明脚本加载没炸（`NameError` 会直接崩在启动）。
-2. 按住 `SHIFT` 有明显加速、松开恢复；`F5` 锁存后画面持续加速。
-3. 有异常就看游戏根目录的 `errorlog.txt`，以及你自己写的 `ce_script.log`。
-
-不生效时的排查顺序：
 
 | 现象 | 先查 |
 |---|---|
-| 一点都不快 | `tpl --name speed` 的 `plan.model` 是不是 `time` 而代码用了帧率法 |
-| 只有动画快、走路不快 | 时间缩放没生效（`System.uptime` 钩子被插件顶了 → `--defer on`） |
-| 快得发抖 / 卡 | 倍率降到 2~3 |
-| 启动直接崩 | 键名写错（`Input::Q` 这种）、或脚本写在 Main 之后 |
+| 启动黑屏 / 报 `NameError` | 键名写错、常量不存在、脚本写在 Main 之后 |
+| 代码跑了但没效果 | 落点错了（`entry` 给的真的是那个方法吗）、条件永远不成立、`enabled?` 被关 |
+| 改的方法没生效 | 被插件顶掉 → `--defer on` 重装；或作者改过签名 → `func` 看真实源码 |
+| 只在一部分场景生效 | 挂的入口只覆盖那个场景（战斗内 vs 地图上），换 `entry` 里的另一个落点 |
+| 时快时慢 / 抖动 | 每帧逻辑里有重活，或者拿帧数当秒用了 |
+| `patch` 后功能诡异 | 没调原方法、或者递归了自己（加守卫） |
+
+---
+
+## 七、和「效果」的分界（别混）
+
+| | 效果 | 脚本 |
+|---|---|---|
+| 触发者 | 某个 ID 被用到（特性/道具/招式） | 时机（每帧、按键、某方法） |
+| 数据要求 | ID 必须存在于 PBS/.dat | 不需要 |
+| 写法 | 处理器注册 / 招式效果类 | loop / hotkey / patch / misc |
+| 命令 | `hooks` → `--kind ability/item/move` | `entry`/`tpl` → `--kind script` |
+
+「让某个特性的伤害 +20%」是效果；「全局伤害 +20%」是脚本（用不了处理器，
+得 patch 伤害计算的公共入口 —— `entry` 里能找到它）。
