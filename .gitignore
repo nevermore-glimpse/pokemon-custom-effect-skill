@@ -1,4 +1,6 @@
 .idea
 Temp/
+temp*/
 __pycache__/
 *.pyc
+.workbuddy/
