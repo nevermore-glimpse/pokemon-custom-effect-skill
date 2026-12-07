@@ -40,6 +40,18 @@ def scripts(game_dir, both=True):
     return _CACHE[key]
 
 
+def game_scripts(game_dir):
+    """
+    游戏**自己**的脚本（排除我们生成的 ce 脚本）。
+
+    ★ 自检类判断（计时模型、键名用没用过）不能把我们自己写进去的东西算进去 ——
+      否则装过一次错误脚本之后，「这个游戏用过 Input::Q」就成立了，越查越错。
+    """
+    return [s for s in scripts(game_dir, both=False)
+            if "ce_custom_effects" not in str(s[3]).lower()
+            and "[ce]" not in str(s[3]).lower()]
+
+
 def clear_cache():
     _CACHE.clear()
     C.clear_cache()
@@ -274,6 +286,32 @@ def grep(game_dir, pattern, limit=60, flags=0):
                 if len(out) >= limit:
                     return out
     return out
+
+
+def timing(game_dir):
+    """
+    这个游戏按什么计时 → {"model","uptime_hits","frame_rate_hits","why"}
+
+    ★ 决定「变速脚本」怎么写，不是猜的：
+      v19 ~ v20.1 —— 全程按帧计时，脚本里 `Graphics.frame_rate` 出现 200+ 次
+                     （v20.1 自己就 `Graphics.frame_rate = 40`），改帧率 = 整局快。
+      v21 起      —— 改成按秒计时，`System.uptime` 出现 300+ 次、帧率只剩个位数；
+                     mkxp.json 里 `vsync`/`syncToRefreshrate` 打开，帧率锁在显示器刷新率，
+                     改帧率**一点用都没有**，只能缩放时间（见 reference/scripts.md）。
+    """
+    up = fr = 0
+    for _mode, _key, _path, _name, text in game_scripts(game_dir):
+        up += text.count("System.uptime")
+        fr += text.count("Graphics.frame_rate")
+    if up >= 20 and up > fr * 3:
+        model, why = "time", "脚本里 System.uptime 出现 %d 次、Graphics.frame_rate 只有 %d 次" % (up, fr)
+    elif fr >= 10 and up * 5 < fr:
+        model, why = "frame", "脚本里 Graphics.frame_rate 出现 %d 次、System.uptime 一次没有" % fr
+    elif up or fr:
+        model, why = "mixed", "两种计时都在用（uptime %d / frame_rate %d）" % (up, fr)
+    else:
+        model, why = "unknown", "脚本里读不到计时调用（可能没解包，或引擎被改过）"
+    return {"model": model, "uptime_hits": up, "frame_rate_hits": fr, "why": why}
 
 
 def engine_ref(version, script, fname):

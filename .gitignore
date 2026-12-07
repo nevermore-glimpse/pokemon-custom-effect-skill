@@ -1,1 +1,4 @@
 .idea
+Temp/
+__pycache__/
+*.pyc

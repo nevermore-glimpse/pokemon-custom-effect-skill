@@ -128,3 +128,24 @@ ItemHandlers::UseOnPokemon.add(:MYITEM, proc { |item, qty, pkmn, scene| ... })
 其它常用：`UseInField`（`item`）、`UseFromBag`（`item`）、`UseText`（`item`）、
 `CanUseInBattle`（v20：`item, pokemon, battler, move, firstAction, battle, scene, showMessages`）、
 `UseInBattle`（`item, battler, battle`）。
+
+## 四、计时 API（自定义脚本 / 变速用）
+
+`tpl --name speed` 会自动数出这个游戏属于哪一档（`plan.model`）。
+数据来源：各版本 `Data/Scripts` 里 `System.uptime` 与 `Graphics.frame_rate` 的出现次数。
+
+| 版本 | `System.uptime` | `Graphics.frame_rate` | 计时方式 | 变速怎么改 |
+|---|---|---|---|---|
+| 19 / 19.1 | 0 | 237 / 235 | 按帧 | `Graphics.frame_rate = 基准 × 倍率` |
+| 20 / 20.1 | 0 | 224 | 按帧（`mkxp.json` 未开 vsync） | 同上 |
+| 21 / 21.1 | 333 | 5 / 4 | 按秒（`vsync` + `syncToRefreshrate` 锁帧） | 缩放 `System.uptime`，帧率无效 |
+
+v21 里读 `System.uptime` 的地方（决定「缩放时间」是否等于「整局变快」）：
+
+| 位置 | 用法 |
+|---|---|
+| `Game_Player` | `System.uptime - @lastdirframe >= 0.075`（转向 / 走动节流） |
+| `Game_Character` | `@wait_start = System.uptime`、`System.uptime - @wait_start < @wait_count` |
+| `TilemapRenderer` | `(System.uptime - @timer_start) / @frame_duration`（动画帧） |
+
+v16 ~ v18 没有可读的基准脚本（rxdata 形态），按帧处理即可。

@@ -10,6 +10,7 @@
 """
 import os
 import shutil
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -61,6 +62,16 @@ def make_v16():
     shutil.copyfile(os.path.join(SRC, "pokemon-essentials-16", "Data",
                                  "Scripts.rxdata"),
                     os.path.join(d, "Data", "Scripts.rxdata"))
+    return d
+
+
+def make_v21():
+    """v21.1 解包形态：按秒计时（System.uptime）那一代。"""
+    d = os.path.join(TMP, "ce_self_v21")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(os.path.join(d, "Data"))
+    shutil.copytree(os.path.join(SRC, "pokemon-essentials-21.1", "Data",
+                                 "Scripts"), os.path.join(d, "Data", "Scripts"))
     return d
 
 
@@ -166,6 +177,200 @@ def test_v16():
     check("删完条目还原", C.read_rxdata_entries(C.rxdata_path(g))[1] == before)
 
 
+def test_script():
+    """自定义脚本：变速 / 热键 / 任意 Ruby（v20.1 按帧、v21.1 按秒）。"""
+    print("\n== 自定义脚本")
+    g20 = os.path.join(TMP, "ce_self_v20")
+    g21 = make_v21()
+
+    check("v20.1 认成按帧计时", G.timing(g20)["model"] == "frame",
+          G.timing(g20))
+    check("v21.1 认成按秒计时", G.timing(g21)["model"] == "time",
+          G.timing(g21))
+
+    sp20 = E.render_script("speed", "20", "sp20", params="factor=2", game_dir=g20)
+    check("v20 走帧率法", sp20["plan"]["use_rate"] and not sp20["plan"]["use_time"],
+          sp20["plan"])
+    check("v20 生成帧率赋值", "Graphics.frame_rate = rate" in sp20["code"])
+    check("v20 不挂 System.uptime",
+          "System.uptime" not in sp20["code"].split("module Input")[0]
+          and "def uptime" not in sp20["code"])
+    check("v20 变速代码结构 OK", V.check_snippet(sp20["code"], g20)["ok"],
+          V.check_snippet(sp20["code"], g20)["problems"])
+
+    sp21 = E.render_script("speed", "21", "sp21", params="factor=3",
+                           game_dir=g21)
+    check("v21 走时间缩放",
+          sp21["plan"]["use_time"] and not sp21["plan"]["use_rate"],
+          sp21["plan"])
+    check("v21 挂 System.uptime", "def uptime" in sp21["code"])
+    check("v21 不写帧率", "Graphics.frame_rate =" not in sp21["code"])
+    check("v21 变速代码结构 OK", V.check_snippet(sp21["code"], g21)["ok"],
+          V.check_snippet(sp21["code"], g21)["problems"])
+    check("倍率写进常量", "FACTOR     = 3.0" in sp21["code"])
+
+    hot = E.render_script("hotkey", "21", "hot", body='pbMessage(_INTL("x"))',
+                          params="key=F6", game_dir=g21)
+    check("热键挂在 Input.update 后面",
+          "alias_method :__ce_orig_update, :update" in hot["code"]
+          and "trigger?(Input::F6)" in hot["code"], hot["code"][:200])
+    check("热键代码结构 OK", V.check_snippet(hot["code"], g21)["ok"],
+          V.check_snippet(hot["code"], g21)["problems"])
+
+    one_line = 'module Pk; def self.x; 1; end; end'
+    misc = E.render_script("misc", "21", "misc", body=one_line, game_dir=g21)
+    check("一行式 Ruby 不误判少 end",
+          V.check_snippet(misc["code"], g21)["ok"],
+          V.check_snippet(misc["code"], g21)["problems"])
+
+    for bad, why in ((dict(params="factor=99"), "倍率超范围"),
+                     (dict(params="hold_key=Q"), "不存在的键名")):
+        try:
+            E.render_script("speed", "21", "bad", game_dir=g21, **bad)
+            check("拒绝" + why, False, "没报错")
+        except ValueError:
+            check("拒绝" + why, True)
+
+    dfor = E.render_script("speed", "21", "spd", game_dir=g21, defer=True)
+    check("--defer 包上 after_plugins",
+          "PkmnCE.after_plugins do" in dfor["code"], dfor["code"][:120])
+
+    rep = A.upsert(g21, "sp21", sp21["code"])
+    check("脚本写入成功", rep["verified"], rep)
+    check("回读有这一段", A.check_installed(g21, "sp21")[0])
+    A.remove(g21, "sp21")
+    check("删掉后没了", not A.check_installed(g21, "sp21")[0])
+
+    # 装过之后自检不能「自己检测自己」
+    A.upsert(g21, "sp21", sp21["code"])
+    check("自检排除自家脚本", G.timing(g21)["model"] == "time",
+          G.timing(g21))
+    A.remove(g21, "sp21")
+
+    sim = E.render_script("speed", "21", "sim", params="factor=2",
+                          game_dir=g21)["code"]
+    _sim(sim)
+    _sim_rate(E.render_script("speed", "20", "sim20", params="factor=2",
+                              game_dir=g20)["code"])
+
+
+SIM_RB = r"""
+$t = 0.0
+$press = nil
+$trig = nil
+module Graphics
+  class << self
+    attr_accessor :frame_rate
+  end
+  self.frame_rate = 40
+  def self.update; end
+end
+module System
+  def self.uptime; $t; end
+end
+module Input
+  SHIFT = 1
+  F5 = 2
+  def self.update; end
+  def self.trigger?(k); $trig == k; end
+  def self.press?(k); $press == k; end
+end
+load "ce_sim_code.rb"
+
+def advance(n)
+  b = System.uptime
+  n.times { $t += 0.02; Input.update; System.uptime }
+  System.uptime - b
+end
+
+warm  = advance(5)                      # 没按键：1 倍
+$press = Input::SHIFT
+hold  = advance(50)                     # 按住 1 秒：2 倍
+$press = nil
+$trig = Input::F5
+advance(1)
+$trig = nil
+latch = advance(50)                     # 锁存：2 倍
+$trig = Input::F5
+advance(1)
+$trig = nil
+off   = advance(50)                     # 取消：1 倍
+near = lambda { |a, b| (a - b).abs < 0.01 }
+ok = near.call(warm, 0.10) && near.call(hold, 2.00) &&
+     near.call(latch, 2.00) && near.call(off, 1.00)
+puts(ok ? "SIM-OK" : "SIM-FAIL %.3f %.3f %.3f %.3f" % [warm, hold, latch, off])
+"""
+
+
+def _sim(code):
+    """有 ruby 就用假引擎跑一遍变速脚本：倍率、锁存、取消、单调性都得对。"""
+    exe = shutil.which("ruby")
+    if not exe:
+        print("  [skip] 没有 ruby，跳过变速脚本的行为模拟")
+        return
+    os.makedirs(TMP, exist_ok=True)
+    with open(os.path.join(TMP, "ce_sim_code.rb"), "w", encoding="utf-8") as f:
+        f.write(code)
+    p = os.path.join(TMP, "ce_sim_speed.rb")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(SIM_RB)
+    r = subprocess.run([exe, p], cwd=TMP, capture_output=True, text=True,
+                       timeout=60)
+    check("变速脚本行为正确（2 倍 / 锁存 / 取消）",
+          "SIM-OK" in (r.stdout or ""),
+          ((r.stdout or "") + (r.stderr or ""))[:400])
+
+
+SIM_RATE_RB = r"""
+$press = nil
+module Graphics
+  @rate = 40
+  class << self
+    attr_accessor :frame_rate
+  end
+  self.frame_rate = 40
+  def self.update; end
+end
+module System
+  def self.uptime; 0.0; end
+end
+module Input
+  SHIFT = 1
+  F5 = 2
+  def self.update; end
+  def self.trigger?(k); false; end
+  def self.press?(k); $press == k; end
+end
+load "ce_sim_rate.rb"
+
+$press = Input::SHIFT
+3.times { Input.update }
+fast = Graphics.frame_rate
+$press = nil
+3.times { Input.update }
+slow = Graphics.frame_rate
+puts((fast == 80 && slow == 40) ? "SIM-OK" : "SIM-FAIL %s %s" % [fast, slow])
+"""
+
+
+def _sim_rate(code):
+    """帧率法（v20 及以前）：按住时 40 → 80，松开回 40。"""
+    exe = shutil.which("ruby")
+    if not exe:
+        print("  [skip] 没有 ruby，跳过帧率法的行为模拟")
+        return
+    os.makedirs(TMP, exist_ok=True)
+    with open(os.path.join(TMP, "ce_sim_rate.rb"), "w", encoding="utf-8") as f:
+        f.write(code)
+    p = os.path.join(TMP, "ce_sim_rate_main.rb")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(SIM_RATE_RB)
+    r = subprocess.run([exe, p], cwd=TMP, capture_output=True, text=True,
+                       timeout=60)
+    check("帧率法行为正确（40 → 80 → 40）", "SIM-OK" in (r.stdout or ""),
+          ((r.stdout or "") + (r.stderr or ""))[:400])
+
+
 def test_doctor():
     print("\n== 引擎指纹 / 基准")
     g = os.path.join(TMP, "ce_self_v20")
@@ -179,11 +384,12 @@ def test_doctor():
 def main():
     test_v20()
     test_v16()
+    test_script()
     test_doctor()
     print("\n%s" % ("全部通过" if not fails else "失败 %d 项：%s"
                     % (len(fails), ", ".join(fails))))
     if "--keep" not in sys.argv:
-        for d in ("ce_self_v20", "ce_self_v16"):
+        for d in ("ce_self_v20", "ce_self_v16", "ce_self_v21"):
             shutil.rmtree(os.path.join(TMP, d), ignore_errors=True)
     return 1 if fails else 0
 

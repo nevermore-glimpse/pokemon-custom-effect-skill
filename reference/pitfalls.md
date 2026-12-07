@@ -108,6 +108,34 @@
 28. `def self.xxx` 的方法要用限定名找（`GameData.load_all`），
     `func --name load_all --script GameData` 能取到源码。
 
+## 自定义脚本（变速 / 热键 / 常驻功能）
+
+32. **v21 起改帧率不会加速。** v20.1 及以前按帧计时（脚本里
+    `Graphics.frame_rate` 出现 224 次，v20.1 自己就 `Graphics.frame_rate = 40`），
+    改帧率整局都快；v21.1 改成按秒计时（`System.uptime` 333 次）、
+    `mkxp.json` 里 `vsync` + `syncToRefreshrate` 把帧率锁在显示器刷新率 ——
+    写 `Graphics.frame_rate = 120` 纯属白费力气。v21 的变速只能缩放 `System.uptime`。
+    判据用 `tpl --name speed` 的 `plan.model`，别背版本号。
+33. **时间缩放要用「虚拟时钟」累加**，不能 `System.uptime * FACTOR` ——
+    直接乘会在切换倍率的瞬间跳一大截（引擎里存着的 `@wait_start`、
+    `@lastdirframe` 全是旧基准），表现是切一次倍率画面抽一下。
+34. **每帧入口只能 alias 再调原方法。** `Input.update` / `Graphics.update` /
+    `System.uptime` 都被引擎用着，直接 `def` 会顶掉原逻辑；而且要
+    `unless method_defined?(:__ce_orig_xxx)` 守卫，否则重载会套娃到栈溢出。
+35. **按键必须挂在 `Input.update` 之后。** 挂在 `Graphics.update` 之后读到的是
+    上一帧状态，`trigger?` 会连触发两帧 —— 锁存类功能表现为「按了没反应」。
+36. **`Input::Q` 这种键名不存在。** RGSS 只有
+    `A B C X Y Z L R SHIFT CTRL ALT DOWN LEFT RIGHT UP F5~F12`；
+    写错 = 启动 `NameError` 黑屏（比「不生效」严重得多）。工具会挡住，
+    别用 `--force` 绕过去。也别用 `Input.pressex?`（RMXP 有、mkxp 没有）。
+37. **`puts` 在游戏里什么也看不到**（Windows 版连控制台都不开）。
+    调试写文件：`File.open("ce_script.log", "a") { |f| f.puts ... }`。
+38. **脚本跑在 `Game.initialize` 之前**：定义模块、挂方法、设开关可以；
+    读存档 / 地图 / `GameData` 会 `Unknown ID`。
+39. **自检不能把自己算进去。** 「这个游戏用过 `Input::X` 吗」「按帧还是按秒」
+    这类判断要排除 `ce_custom_effects` —— 否则装过一次错误脚本之后，
+    检测结果就被自己污染了（工具已排除，自己写检测脚本时同理）。
+
 ## 改官方已有特性 / 道具的行为
 
 `HandlerHash#add` 是 `@hash[id] = proc`（**覆盖**，不是追加），所以

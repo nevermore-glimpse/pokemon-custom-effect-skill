@@ -55,7 +55,13 @@ def _strip_code(line):
 
 
 def _balance(text):
-    """结构检查 → (problems, stats)。"""
+    """
+    结构检查 → (problems, stats)
+
+    ★ 按 `;` 拆成语句再数，别只看行首 —— 自定义脚本里
+      `module X; def self.y; ...; end; end` 这种一行写法很常见，
+      按行数会误判成「少 end」，把人挡在 --force 后面。
+    """
     problems = []
     depth = 0
     paren = brace = bracket = 0
@@ -66,21 +72,25 @@ def _balance(text):
         paren += line.count("(") - line.count(")")
         brace += line.count("{") - line.count("}")
         bracket += line.count("[") - line.count("]")
-        s = line.strip()
-        if _END.match(s):
-            depth -= 1
+        for part in line.split(";"):
+            p = part.strip()
+            if not p:
+                continue
+            ends = len(re.findall(r"(?:^|\s)end\b", p))
+            opens = 1 if (_OPEN_KW.match(p) or _DO_TAIL.search(p)) else 0
+            depth += opens - ends
             if depth < 0:
-                problems.append({"line": no, "why": "多出来一个 end"})
+                problems.append({"line": no, "kind": "structure",
+                                 "why": "多出来一个 end"})
                 depth = 0
-            continue
-        if _OPEN_KW.match(s) or _DO_TAIL.search(s):
-            depth += 1
     if depth != 0:
-        problems.append({"line": 0, "why": "还差 %d 个 end（%s）"
-                         % (depth, "多" if depth < 0 else "少")})
+        problems.append({"line": 0, "kind": "structure",
+                         "why": "还差 %d 个 end（%s）"
+                                % (abs(depth), "多" if depth < 0 else "少")})
     for name, v in (("()", paren), ("{}", brace), ("[]", bracket)):
         if v != 0:
-            problems.append({"line": 0, "why": "%s 不配对（差 %d）" % (name, v)})
+            problems.append({"line": 0, "kind": "structure",
+                             "why": "%s 不配对（差 %d）" % (name, v)})
     return problems
 
 
@@ -92,18 +102,20 @@ def _markers_ok(text):
         m = re.match(r"^# >>> ce:(\S+)\s*$", line)
         if m:
             if cur:
-                problems.append({"line": no, "why": "上一段 %s 没有收尾标记" % cur})
+                problems.append({"line": no, "kind": "marker",
+                                 "why": "上一段 %s 没有收尾标记" % cur})
             cur = m.group(1)
             continue
         m = re.match(r"^# <<< ce:(\S+)\s*$", line)
         if m:
             if cur != m.group(1):
-                problems.append({"line": no,
+                problems.append({"line": no, "kind": "marker",
                                  "why": "收尾标记 %s 和开头 %s 对不上"
                                         % (m.group(1), cur)})
             cur = None
     if cur:
-        problems.append({"line": 0, "why": "段 %s 没有收尾标记" % cur})
+        problems.append({"line": 0, "kind": "marker",
+                         "why": "段 %s 没有收尾标记" % cur})
     return problems
 
 
@@ -114,11 +126,13 @@ def _symbols(text):
 
 def check_snippet(text, game_dir=None):
     """
-    检查一段（或整份）代码 → {"ok": bool, "problems": [...], "stats": {...}}
+    检查一段（或整份）代码 → {"ok", "problems", "warnings", "stats", "ruby"}
 
     game_dir 给了才做「钩子/ID 是否真实存在」的语义检查。
+    warnings 不挡写入，但都是「写得出来、跑不起来」的坑（自定义脚本尤其多）。
     """
     problems = list(_balance(text)) + list(_markers_ok(text))
+    warns = _script_warnings(text, game_dir)
     stats = {"bytes": len(str(text or "").encode("utf-8")),
              "lines": str(text or "").count("\n") + 1,
              "symbols": _symbols(text)}
@@ -127,8 +141,41 @@ def check_snippet(text, game_dir=None):
     r = ruby_syntax(text) if game_dir else {"ok": None}
     if r.get("ok") is False:
         problems.append({"line": 0, "why": "ruby -c 报错：" + r.get("detail", "")})
-    return {"ok": not problems, "problems": problems, "stats": stats,
-            "ruby": r.get("ok")}
+    elif r.get("ok") is True:
+        # 本机有 ruby 且它说没问题 —— 我们自己那套「数 end」的近似判断就别挡路了
+        problems = [p for p in problems if p.get("kind") != "structure"]
+    return {"ok": not problems, "problems": problems, "warnings": warns,
+            "stats": stats, "ruby": r.get("ok")}
+
+
+def _script_warnings(text, game_dir):
+    """
+    自定义脚本专有的「能写但没效果」检查（不挡写入）。
+
+    ★ 这三条都是实测踩过的：v21 改帧率不加速、直接 def update 顶掉原逻辑、
+      游戏里看不到 puts —— 在游戏里都是「静默不生效」，最难查。
+    """
+    text = str(text or "")
+    warns = []
+    if re.search(r"Graphics\.frame_rate\s*=", text) and game_dir:
+        model = ""
+        try:
+            import ce_game as G
+            model = (G.timing(game_dir) or {}).get("model") or ""
+        except Exception:                          # noqa: BLE001
+            model = ""
+        if model == "time":
+            warns.append({"why": "这个游戏按秒计时（System.uptime 满脚本都是）+ vsync 锁帧，"
+                                 "改 Graphics.frame_rate 不会加速 —— 用 --template speed 让它"
+                                 "按计时模型自己选（v21 走时间缩放）"})
+    if re.search(r"^[ \t]*def[ \t]+(?:self\.)?update\b", text, re.M) \
+            and "alias" not in text:
+        warns.append({"why": "直接 def update 会把原逻辑整个顶掉：先 alias 原方法，"
+                             "再在自己的实现里调用它"})
+    if re.search(r"^[ \t]*(puts|print|p)[ \t(]", text, re.M):
+        warns.append({"why": "游戏窗口没有标准输出（Windows 版连控制台都不开）："
+                             "调试信息写文件，写法见 reference/scripts.md"})
+    return warns
 
 
 def _semantic(text, game_dir):

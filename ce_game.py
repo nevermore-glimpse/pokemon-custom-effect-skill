@@ -137,6 +137,7 @@ def profile(game_dir, deep=False):
             for kind, slot in tables.items()
         }
         out["moves"] = L.move_containers(root)
+        out["timing"] = L.timing(root)
     return out
 
 
@@ -273,3 +274,16 @@ def plugin_defines(game_dir, method):
 def data_ids(game_dir, kind):
     """某类数据的全部 ID → (集合 or None, 来源说明)。先 PBS 后 .dat。"""
     return C.data_ids(game_dir, kind)
+
+
+# ------------------------------------------------------------------
+# 计时模型（自定义脚本用：变速脚本靠它决定改帧率还是改时间）
+# ------------------------------------------------------------------
+def timing(game_dir):
+    """
+    这个游戏按帧计时还是按秒计时 → {"model","uptime_hits","frame_rate_hits","why"}
+
+    model: frame（v19~v20.1）/ time（v21 起）/ mixed / unknown
+    """
+    import ce_locate as L
+    return L.timing(game_dir)

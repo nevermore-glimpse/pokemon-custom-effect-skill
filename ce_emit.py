@@ -132,6 +132,45 @@ LEGACY_ANCHORS = {
 # 招式 FunctionCode 建议值（避开官方 000-1FF 与描述式命名）
 _DEFAULT_MOVE_CODE = {"legacy": "1F0", "v18": "1F0", "v19": "1F0"}
 
+# ------------------------------------------------------------------
+# 自定义脚本模板（不是「效果」——没有钩子，直接给游戏加功能）
+# ------------------------------------------------------------------
+# params 是默认值；`--params "factor=3,hold_key=CTRL"` 覆盖。
+SCRIPT_TEMPLATES = {
+    "speed": {
+        "file": "script_speed.rb",
+        "title": "游戏变速",
+        "desc": "按住 / 锁存加速（帧率法 + 时间缩放，按这个游戏的计时模型自动选）",
+        "params": {"factor": "2.0", "hold_key": "SHIFT", "toggle_key": "F5"},
+        "body": False,
+    },
+    "hotkey": {
+        "file": "script_hotkey.rb",
+        "title": "热键触发",
+        "desc": "按一下某个键就跑一段代码（调试开关、一键存档、跳过演出…）",
+        "params": {"key": "F6"},
+        "body": True,
+    },
+    "misc": {
+        "file": "script_misc.rb",
+        "title": "任意脚本",
+        "desc": "原样落一段 Ruby（定义模块、挂方法、改全局开关）",
+        "params": {},
+        "body": True,
+    },
+}
+SCRIPT_TEMPLATE_ORDER = ("speed", "hotkey", "misc")
+
+# 按键名：Input:: 后面的常量。给错就是 NameError（游戏一启动就黑屏），必须挡在前面。
+_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+# RGSS1 ~ mkxp 都认的按键常量，这些不用去游戏里找痕迹
+_STD_KEYS = set(["A", "B", "C", "X", "Y", "Z", "L", "R", "SHIFT", "CTRL", "ALT",
+                 "DOWN", "LEFT", "RIGHT", "UP",
+                 "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"])
+_MAX_FACTOR = 8.0
+_MIN_FACTOR = 0.1
+
+
 
 def read_template(name):
     with io.open(os.path.join(TEMPLATE_DIR, name), "r", encoding="utf-8") as f:
@@ -255,11 +294,12 @@ def suggest_move_code(game_dir, family):
 # 渲染
 # ------------------------------------------------------------------
 def render(kind, family, hook, target_id, slug, body, desc="",
-           args=None, code=None, parent=None, game_dir=None, defer=False):
+           args=None, code=None, parent=None, game_dir=None, defer=False,
+           template=None, params=None):
     """
     返回成品 Ruby 片段（一段，带 ce:<slug> 标记）。
 
-      kind     ability / item / move
+      kind     ability / item / move / patch / snippet / script
       family   16 / 17 / 18 / 19 / 20 / 21
       hook     ability、item：处理器名（OnSwitchIn / UseOnPokemon …）
                move：重写的方法名（pbEffectGeneral …）
@@ -269,7 +309,12 @@ def render(kind, family, hook, target_id, slug, body, desc="",
       args     参数名列表（现读的）；不给就按签名默认
       code     move 专用：FunctionCode
       parent   move 专用：父类
+      template script 专用：speed / hotkey / misc
     """
+    if kind == "script":
+        return render_script(template or "misc", family, slug, body, desc=desc,
+                             params=params, game_dir=game_dir,
+                             defer=defer)["code"]
     fam = str(family)
     ident = str(target_id or "").strip()
     ident = ident if ident.startswith(":") else ":" + ident if ident else ""
@@ -394,6 +439,248 @@ def _resolve_hook(game_dir, kind, hook, args):
 
 def suggest_move_code_default(family):
     return _DEFAULT_MOVE_CODE.get(str(family), "1F0")
+
+
+# ------------------------------------------------------------------
+# 自定义脚本（不是「效果」：没有钩子，直接给游戏加功能）
+# ------------------------------------------------------------------
+# 帧率法：v19~v20.1 全程按帧计时，改帧率 = 整局快。必须留在 begin/rescue 里 ——
+# v21 起的引擎可能不让写（写了也不会快，vsync 锁在显示器刷新率）。
+_RATE_APPLY = """# 帧率法：这个引擎按帧计时，帧率一改，整局都快（动画 / 等待 / 移动全按帧算）
+@base_rate ||= (Graphics.frame_rate rescue 40)
+rate = (@base_rate * (want ? FACTOR : 1.0)).round
+rate = 1 if rate < 1
+begin
+  Graphics.frame_rate = rate
+rescue StandardError
+  # 这个引擎不让写帧率（v21 起常见）：别炸，靠时间缩放那条路
+end"""
+
+# 时间缩放：v21 起动画/等待/移动全读 System.uptime（秒）。把它乘上倍率，
+# 等于把整局的「经过时间」放大 —— 这才是 v21 唯一有效又不断档的做法。
+_SCALE_METHOD = """# System.uptime 是引擎的秒表（v21 起几乎所有动画 / 等待 / 移动都读它）。
+# 把「真实经过的秒数」乘上倍率交回去 = 整局加速；切换倍率时不断档。
+def scale(real)
+  if @last_real.nil? || real < @last_real
+    @last_real = real
+    @virt = real
+    return real
+  end
+  delta = real - @last_real
+  @last_real = real
+  @virt += delta * (active? ? FACTOR : 1.0)
+  @virt
+end"""
+
+_SYSTEM_HOOK = """if defined?(System) && System.respond_to?(:uptime)
+  module System
+    class << self
+      unless method_defined?(:__ce_orig_uptime)
+        alias_method :__ce_orig_uptime, :uptime
+      end
+
+      def uptime
+        PkmnCE::Speed.scale(__ce_orig_uptime)
+      end
+    end
+  end
+end"""
+
+
+def script_params(name, raw):
+    """
+    模板默认值 + `--params "k=v,k=v"` → 参数字典。
+
+    ★ 参数名写错直接报错（并列可用参数），别等到游戏里发现没生效。
+    """
+    spec = SCRIPT_TEMPLATES.get(str(name or ""))
+    if not spec:
+        raise ValueError("没有脚本模板 %r（可选：%s）"
+                         % (name, " / ".join(SCRIPT_TEMPLATE_ORDER)))
+    out = dict(spec["params"])
+    for part in str(raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError("--params 要写成 k=v,k=v（现在 %r）" % part)
+        k, v = part.split("=", 1)
+        k = k.strip().lower()
+        if k not in out:
+            raise ValueError("模板 %s 没有参数 %s（可用：%s）"
+                             % (name, k, ", ".join(sorted(out)) or "无"))
+        out[k] = v.strip()
+    return out
+
+
+def _factor_of(raw):
+    try:
+        f = float(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError("factor 要给数字（现在 %r，例如 factor=2.5）" % raw)
+    if f < _MIN_FACTOR or f > _MAX_FACTOR:
+        raise ValueError("factor 只支持 %s ~ %s（现在 %s）"
+                         % (_MIN_FACTOR, _MAX_FACTOR, f))
+    return f
+
+
+def _key_of(raw, field):
+    k = str(raw or "").strip().upper()
+    if not _KEY_RE.match(k):
+        raise ValueError(
+            "%s 要写 Input 的按键常量（SHIFT / CTRL / ALT / F5~F9 / A / B / C / X / Y / Z / L / R），"
+            "现在 %r —— 写错会在游戏启动时 NameError 黑屏" % (field, raw))
+    return k
+
+
+def _fmt_factor(f):
+    """2.0 → "2.0"，0.5 → "0.5"（Ruby 里必须是浮点，整数倍率乘出来会被截断）。"""
+    s = ("%.2f" % float(f)).rstrip("0").rstrip(".")
+    return s if "." in s else s + ".0"
+
+
+def _key_used(game_dir, key):
+    """这个游戏自己的脚本里有没有用过 Input::KEY（判断键名靠不靠谱）。"""
+    if not game_dir:
+        return None
+    needle = "Input::" + key
+    for _m, _k, _p, _n, text in L.game_scripts(game_dir):
+        if needle in text:
+            return True
+    return False
+
+
+def _check_key(game_dir, key, field):
+    """
+    键名不在 RGSS 标准表里、这个游戏又没用过 → 直接拒。
+
+    ★ `Input::Q` 这种不存在于任何 RGSS 版本的常量，写在脚本里 =
+      游戏启动 NameError 黑屏，比「不生效」严重得多，不能只提示。
+    """
+    if key in _STD_KEYS:
+        return
+    seen = _key_used(game_dir, key)
+    keys = " / ".join(sorted(_STD_KEYS))
+    if seen:
+        return
+    if seen is None:
+        raise ValueError("%s=%s 不是 RGSS 标准键名，又没给游戏目录没法确认；"
+                         "标准键：%s" % (field, key, keys))
+    raise ValueError("%s=%s：这个游戏里从没出现过 Input::%s，RGSS 只认 %s；"
+                     "写错会让游戏启动时 NameError" % (field, key, key, keys))
+
+
+def speed_plan(game_dir, family, params=None):
+    """
+    变速脚本的最佳策略（按这个游戏的计时模型定，不猜）：
+
+      frame  v19~v20.1：按帧计时 → 改 Graphics.frame_rate
+      time   v21 起    ：按秒计时 + vsync 锁帧 → 缩放 System.uptime
+      mixed  /unknown  ：两条路都挂，运行时自己兜底
+    """
+    t = G.timing(game_dir) if game_dir else {}
+    model = (t or {}).get("model") or "unknown"
+    if model == "unknown":
+        use_rate = use_time = True
+    else:
+        use_rate = model in ("frame", "mixed")
+        use_time = model in ("time", "mixed")
+    if not use_rate and not use_time:
+        use_rate = use_time = True
+    notes = {
+        "frame": "这个游戏按帧计时（脚本里 Graphics.frame_rate 出现 %d 次），"
+                 "改帧率就能整局加速" % int(t.get("frame_rate_hits") or 0),
+        "time": "这个游戏按秒计时（System.uptime 出现 %d 次，帧率锁在显示器刷新率），"
+                "改帧率无效 —— 改成缩放时间" % int(t.get("uptime_hits") or 0),
+        "mixed": "这个游戏两种计时都在用（uptime %d / frame_rate %d），帧率和时间一起调"
+                 % (int(t.get("uptime_hits") or 0), int(t.get("frame_rate_hits") or 0)),
+        "unknown": "认不出计时模型（脚本没解包或引擎被改过），帧率和时间两条路都挂上",
+    }
+    return {"model": model, "use_rate": use_rate, "use_time": use_time,
+            "uptime_hits": int(t.get("uptime_hits") or 0),
+            "frame_rate_hits": int(t.get("frame_rate_hits") or 0),
+            "why": (t or {}).get("why", ""),
+            "note": notes.get(model, notes["unknown"])}
+
+
+def render_script(template, family, slug, body="", desc="", params=None,
+                  game_dir=None, defer=False):
+    """
+    自定义脚本 → {"code","template","params","plan","warnings"}
+
+      speed   变速：按住加速 / 锁存，按计时模型自动选帧率法或时间缩放
+      hotkey  Input.update 之后判断按键，跑正文
+      misc    原样落一段（等价于老 snippet，但有话说明白）
+    """
+    name = str(template or "misc").strip().lower()
+    spec = SCRIPT_TEMPLATES.get(name)
+    if not spec:
+        raise ValueError("没有脚本模板 %r（可选：%s）"
+                         % (template, " / ".join(SCRIPT_TEMPLATE_ORDER)))
+    p = dict(spec["params"])
+    if isinstance(params, str):
+        p = script_params(name, params)
+    elif params:
+        for k, v in params.items():
+            k = str(k).strip().lower()
+            if k not in p:
+                raise ValueError("模板 %s 没有参数 %s（可用：%s）"
+                                 % (name, k, ", ".join(sorted(p)) or "无"))
+            p[k] = str(v)
+    desc = desc or spec["title"]
+    plan, warns = {}, []
+
+    if name == "speed":
+        plan = speed_plan(game_dir, family, p)
+        factor = _factor_of(p.get("factor"))
+        hold = _key_of(p.get("hold_key"), "hold_key")
+        toggle = _key_of(p.get("toggle_key"), "toggle_key")
+        if factor > 4:
+            warns.append("倍率 %s 偏高：有些逻辑按「每帧最多推进多少秒」写的，太高会跳帧/抖动，3~4 最稳"
+                         % p.get("factor"))
+        if factor < 1:
+            warns.append("倍率 < 1 是慢放：帧率法会明显掉帧，时间缩放那条路才干净")
+        for field, key in (("hold_key", hold), ("toggle_key", toggle)):
+            _check_key(game_dir, key, field)
+        apply_body = []
+        if plan["use_rate"]:
+            apply_body.append(_RATE_APPLY)
+        if plan["use_time"]:
+            apply_body.append("# 时间缩放不用在切换时做任何事：scale() 每帧按当时的倍率累计")
+        code = _fill(read_template(spec["file"]), {
+            "SLUG": slug, "DESC": desc, "PLAN_NOTE": plan["note"],
+            "FACTOR": _fmt_factor(factor), "HOLD_KEY": hold, "TOGGLE_KEY": toggle,
+            "APPLY_BODY": _indent("\n".join(apply_body), 8) if apply_body else "",
+            "SCALE_BLOCK": ("\n" + _indent(_SCALE_METHOD, 6) + "\n")
+            if plan["use_time"] else "",
+            "SYSTEM_HOOK_BLOCK": ("\n" + _SYSTEM_HOOK) if plan["use_time"] else "",
+        })
+    elif name == "hotkey":
+        key = _key_of(p.get("key"), "key")
+        if not str(body or "").strip():
+            raise ValueError("hotkey 模板要正文：按键时要干的事（--body 文件 / --inline 代码）")
+        _check_key(game_dir, key, "key")
+        plan = {"key": key}
+        code = _fill(read_template(spec["file"]), {
+            "SLUG": slug, "DESC": desc, "KEY": key, "BODY": _indent(body, 8),
+        })
+    else:                                    # misc
+        if not str(body or "").strip():
+            raise ValueError("misc 模板要正文（--body 文件 / --inline 代码）")
+        plan = {"body_lines": str(body).strip("\n").count("\n") + 1}
+        code = _fill(read_template(spec["file"]), {
+            "SLUG": slug, "DESC": desc, "BODY": str(body).strip("\n"),
+        })
+
+    if defer:
+        # 模板头两行是 `# ---- slug ----` / `# desc`，外壳里已经有了，去掉免得重复
+        inner = "\n".join(str(code).split("\n")[2:]).lstrip("\n")
+        code = _fill(read_template("script_deferred.rb"), {
+            "SLUG": slug, "DESC": desc, "BODY": _indent(inner, 2),
+        })
+    return {"code": code, "template": name, "params": p,
+            "plan": plan, "warnings": warns}
+
 
 
 # ------------------------------------------------------------------

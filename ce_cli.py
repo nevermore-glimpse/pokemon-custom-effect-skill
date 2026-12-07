@@ -6,7 +6,7 @@
 
 命令一览
 --------
-    scan     <game> [--deep]                体检：版本、引擎世代、脚本容器、PBS
+    scan     <game> [--deep]                体检：版本、引擎世代、脚本容器、PBS、计时模型
     hooks    <game> --kind ability [--want 登场时降攻击] [--all]
                                             可用的效果钩子 + 参数表（现读游戏）
     func     <game> --script PokeBattle_Battler --name pbSpeed
@@ -20,6 +20,9 @@
                                             只生成代码，不落盘
     install  <game> --kind ... --slug my_ability --body b.rb
                                             生成 + 校验 + 写进游戏（默认 dry-run 关闭）
+    install  <game> --kind script --template speed --slug game_speed --params "factor=2.5"
+                                            自定义脚本：变速 / 热键 / 任意 Ruby
+    tpl      <game>                         脚本模板清单 + 这个游戏适合哪个
     remove   <game> --slug my_ability       只删这一段
     list     <game>                         现在装了哪些段
     verify   <game> [--file f]              语法/结构校验
@@ -29,6 +32,7 @@
 import argparse
 import io
 import json
+import re
 import sys
 
 import ce_boot
@@ -47,11 +51,13 @@ def out(obj):
     return 0
 
 
-def _read_body(args):
+def _read_body(args, required=True):
     if args.inline:
         return args.inline
     if not args.body:
-        raise SystemExit("缺 --body <文件> 或 --inline <代码>")
+        if required:
+            raise SystemExit("缺 --body <文件> 或 --inline <代码>")
+        return ""
     with io.open(args.body, "r", encoding="utf-8") as f:
         return f.read()
 
@@ -142,47 +148,87 @@ def cmd_check(args):
     return out(info)
 
 
-def _defer(args, prof):
-    """要不要把补丁延迟到插件加载之后（auto = 有插件系统就延迟）。"""
+def _defer(args, prof, methods=()):
+    """要不要把补丁延迟到插件加载之后（auto = 有插件就延迟；script 只在插件也改同一方法时延迟）。"""
     mode = getattr(args, "defer", "auto")
     if mode == "auto":
-        return bool((prof.get("plugin") or {}).get("has_manager"))
+        if not (prof.get("plugin") or {}).get("has_manager"):
+            return False
+        if methods is None:        # 脚本模板明确表示「auto 不延迟」（misc）
+            return False
+        if methods:
+            return any(G.plugin_defines(args.game, m) for m in methods)
+        return True
     return mode == "on"
 
 
+def _defer_methods(args):
+    """script 补的是每帧入口，只有插件也定义它们时才值得延迟；None = auto 一律不延迟。"""
+    if args.kind != "script":
+        return ()
+    tpl = (getattr(args, "template", "") or "misc").lower()
+    if tpl == "speed":
+        return ("update", "self.update", "uptime")
+    if tpl == "hotkey":
+        return ("update", "self.update")
+    return None
+
+
 def _need_id(args):
-    if args.kind not in ("patch", "snippet") and not args.id:
+    if args.kind not in ("patch", "snippet", "script") and not args.id:
         raise SystemExit("--kind %s 必须给 --id" % args.kind)
+
+
+def _build(args, prof):
+    """按 kind 生成成品代码 → (text, extra, defer)。render / install 共用。"""
+    fam = prof["family"]
+    if args.kind == "script":
+        tpl = args.template or "misc"
+        defer = _defer(args, prof, _defer_methods(args))
+        got = E.render_script(tpl, fam, args.slug,
+                              _read_body(args, required=False),
+                              desc=args.desc or "",
+                              params=E.script_params(tpl, args.params),
+                              game_dir=args.game, defer=defer)
+        extra = {"template": got["template"], "params": got["params"],
+                 "script_plan": got["plan"],
+                 "script_warnings": got["warnings"]}
+        return got["code"], extra, defer
+
+    code = args.code
+    if args.kind == "move" and not code:
+        code = E.suggest_move_code(args.game, fam)
+    defer = _defer(args, prof, _defer_methods(args))
+    text = E.render(args.kind, fam, args.hook, args.id, args.slug,
+                    _read_body(args), desc=args.desc or "",
+                    args=_args_list(args.args), code=code,
+                    parent=args.parent, game_dir=args.game, defer=defer)
+    extra = {}
+    if args.kind == "move":
+        extra = {"function_code": code,
+                 "class_name": E.move_class_name(fam, code)}
+    if args.kind in ("ability", "item"):
+        extra = {"data": E.pbs_hint(args.game, args.kind, args.id)}
+    if args.kind == "patch":
+        ov = G.plugin_defines(args.game, args.hook)
+        extra = {"patched": "%s#%s" % (args.parent or "?", args.hook or "?"),
+                 "plugin_overrides": ov}
+        if ov and not defer:
+            extra["warning"] = (
+                "这些插件里也定义了 %s：%s。插件在普通脚本之后加载，"
+                "现在这个补丁会被顶掉 —— 用 --defer on 重装"
+                % (args.hook, "；".join(ov)))
+    return text, extra, defer
 
 
 def cmd_render(args):
     _need_id(args)
     prof = G.profile(args.game)
-    fam = prof["family"]
-    code = args.code
-    if args.kind == "move" and not code:
-        code = E.suggest_move_code(args.game, fam)
-    defer = _defer(args, prof)
-    text = E.render(args.kind, fam, args.hook, args.id, args.slug,
-                    _read_body(args), desc=args.desc or "",
-                    args=_args_list(args.args), code=code,
-                    parent=args.parent, game_dir=args.game, defer=defer)
-    chk = V.check_snippet(text, args.game)
-    res = {"family": fam, "kind": args.kind, "slug": args.slug,
-           "defer": defer, "code": text, "verify": chk}
-    if args.kind == "move":
-        res["function_code"] = code
-        res["class_name"] = E.move_class_name(fam, code)
-    if args.kind in ("ability", "item"):
-        res["data"] = E.pbs_hint(args.game, args.kind, args.id)
-    if args.kind == "patch":
-        res["patched"] = "%s#%s" % (args.parent or "?", args.hook or "?")
-        ov = G.plugin_defines(args.game, args.hook)
-        res["plugin_overrides"] = ov
-        if ov and not defer:
-            res["warning"] = ("这些插件里也定义了 %s：%s。插件在普通脚本之后加载，"
-                              "现在这个补丁会被顶掉 —— 去掉 --defer off 重装（或让"
-                              "--defer 保持 auto）" % (args.hook, "；".join(ov)))
+    text, extra, defer = _build(args, prof)
+    res = {"family": prof["family"], "kind": args.kind, "slug": args.slug,
+           "defer": defer, "code": text,
+           "verify": V.check_snippet(text, args.game)}
+    res.update(extra)
     if args.out:
         with io.open(args.out, "w", encoding="utf-8", newline="") as f:
             f.write(text)
@@ -193,31 +239,11 @@ def cmd_render(args):
 def cmd_install(args):
     _need_id(args)
     prof = G.profile(args.game)
-    fam = prof["family"]
-    code = args.code
-    if args.kind == "move" and not code:
-        code = E.suggest_move_code(args.game, fam)
-    defer = _defer(args, prof)
-    text = E.render(args.kind, fam, args.hook, args.id, args.slug,
-                    _read_body(args), desc=args.desc or "",
-                    args=_args_list(args.args), code=code,
-                    parent=args.parent, game_dir=args.game, defer=defer)
+    text, extra, defer = _build(args, prof)
     chk = V.check_snippet(text, args.game)
-    res = {"family": fam, "slug": args.slug, "defer": defer, "verify": chk,
-           "code": text, "applied": None,
-           "data": E.pbs_hint(args.game, args.kind, args.id) if
-           args.kind in ("ability", "item") else None}
-    if args.kind == "move":
-        res["function_code"] = code
-        res["class_name"] = E.move_class_name(fam, code)
-    if args.kind == "patch":
-        ov = G.plugin_defines(args.game, args.hook)
-        res["plugin_overrides"] = ov
-        if ov and not defer:
-            res["warning"] = (
-                "这些插件里也定义了 %s：%s。插件在普通脚本之后加载，"
-                "现在这个补丁会被顶掉 —— 用 --defer on 重装"
-                % (args.hook, "；".join(ov)))
+    res = {"family": prof["family"], "kind": args.kind, "slug": args.slug,
+           "defer": defer, "verify": chk, "code": text, "applied": None}
+    res.update(extra)
     if chk["ok"] or args.force:
         if defer:
             # 先装延迟安装器（只装一次，多个补丁共用）
@@ -240,6 +266,42 @@ def cmd_remove(args):
 def cmd_list(args):
     return out({"script": A.read_ce_script(args.game)[:200],
                 "blocks": A.list_blocks(args.game)})
+
+
+def _has_input_update(game_dir):
+    """这个游戏有没有 Input.update（热键脚本要挂在它后面）。"""
+    for _m, _k, _p, _n, text in L.scripts(game_dir, both=False):
+        if re.search(r"(?:module|class)[ \t]+Input\b", text) \
+                and re.search(r"^[ \t]*def[ \t]+(?:self\.)?update\b", text, re.M):
+            return True
+    return False
+
+
+def cmd_tpl(args):
+    """脚本模板清单：每个模板要什么参数、这个游戏适不适合、变速走哪条路。"""
+    fam = G.profile(args.game)["family"] if args.game else ""
+    items = []
+    for name in E.SCRIPT_TEMPLATE_ORDER:
+        spec = E.SCRIPT_TEMPLATES[name]
+        if args.name and args.name != name:
+            continue
+        row = {"template": name, "title": spec["title"], "desc": spec["desc"],
+               "params": spec["params"], "needs_body": spec["body"],
+               "fit": "通用"}
+        if args.game:
+            if name == "speed":
+                plan = E.speed_plan(args.game, fam)
+                row["plan"] = plan
+                row["fit"] = plan["note"]
+            elif name == "hotkey":
+                row["fit"] = ("能挂：这个游戏有 Input.update"
+                              if _has_input_update(args.game)
+                              else "⚠ 没找到 Input.update，热键可能挂不住（先 grep 确认）")
+        items.append(row)
+    res = {"family": fam, "templates": items}
+    if args.game and (not args.name or args.name == "speed"):
+        res["timing"] = G.timing(args.game)
+    return out(res)
 
 
 def cmd_verify(args):
@@ -301,8 +363,9 @@ def build_parser():
 
     def body_opts(s):
         s.add_argument("--kind", required=True,
-                       choices=["ability", "item", "move", "patch", "snippet"])
-        s.add_argument("--id", default="", help="特性/道具/招式 ID（patch 不需要）")
+                       choices=["ability", "item", "move", "patch", "snippet",
+                                "script"])
+        s.add_argument("--id", default="", help="特性/道具/招式 ID（patch/script 不需要）")
         s.add_argument("--hook", default="")
         s.add_argument("--slug", required=True)
         s.add_argument("--body", default="", help="代码正文文件")
@@ -312,6 +375,10 @@ def build_parser():
         s.add_argument("--parent", default="",
                        help="招式父类；patch 时是要覆盖的类（如 Battle::Battler）")
         s.add_argument("--desc", default="", help="这段代码的说明（写进注释）")
+        s.add_argument("--template", default="",
+                       help="script 专用：speed / hotkey / misc")
+        s.add_argument("--params", default="",
+                       help='script 专用：模板参数，如 "factor=2.5,hold_key=CTRL"')
 
     s = add("render", cmd_render, "只生成代码，不落盘")
     body_opts(s)
@@ -331,6 +398,11 @@ def build_parser():
     s.add_argument("--dry", action="store_true")
 
     add("list", cmd_list, "现在装了哪些段")
+
+    s = sub.add_parser("tpl", help="脚本模板清单（哪个适合这个游戏、走哪条路）")
+    s.add_argument("game", nargs="?", default="", help="游戏根目录（可选）")
+    s.add_argument("--name", default="", help="只看某一个模板（speed / hotkey / misc）")
+    s.set_defaults(func=cmd_tpl)
 
     s = add("verify", cmd_verify, "校验语法/结构")
     s.add_argument("--file", default="")
